@@ -101,9 +101,8 @@ FORM_DEFAULTS = {
     "inp_min_exp": 0,
     "inp_max_exp": 5,
     "inp_work_modes": ["Hybrid", "Remote"],
-    "inp_freshness": "Past 24 Hours",
+    "inp_freshness": "Past 7 Days",
     "inp_apply_mode": "All Jobs (Naukri Direct + External Sites)",
-    "inp_min_match": 0,
     "inp_blacklist": "",
     "inp_max_jobs": 10,
     "inp_custom_qa": "",
@@ -126,6 +125,7 @@ for key, default in {
     "saved_resume_name": "",
     "seen_job_ids": set(),
     "pending_question": None,
+    "pending_otp": False,
     "auto_resume_now": False,
     "saved_user_payload": None,
 }.items():
@@ -178,7 +178,6 @@ def parse_resume_bytes(resume_bytes):
     lower_text = raw_text.lower()
     lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
 
-    # 1. Extract Full Name from Top Header Lines
     detected_name = ""
     skip_words = (
         "resume", "curriculum", "vitae", "profile", "summary", "objective",
@@ -198,11 +197,9 @@ def parse_resume_bytes(resume_bytes):
             detected_name = clean_ln.title() if clean_ln.isupper() else clean_ln
             break
 
-    # 2. Extract Email
     email_m = re.search(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}", raw_text)
     detected_email = email_m.group(0) if email_m else ""
 
-    # 3. Extract Indian 10-Digit Mobile Number
     detected_phone = ""
     phone_candidates = re.findall(r"(?:\+91[\s-]?)?(?:0)?([6-9][\d\s-]{9,12})", raw_text)
     for cand in phone_candidates:
@@ -211,7 +208,6 @@ def parse_resume_bytes(resume_bytes):
             detected_phone = digits
             break
 
-    # 4. Extract Total Experience (Years)
     detected_exp = 0
     exp_m = re.search(
         r"(\d+(?:\.\d+)?)\+?\s*(?:years|yrs)\s*(?:of)?\s*(?:experience|exp|it experience|work experience)",
@@ -230,7 +226,6 @@ def parse_resume_bytes(resume_bytes):
             if starts and ends and max(ends) >= min(starts):
                 detected_exp = max(0, min(35, max(ends) - min(starts)))
 
-    # 5. Extract Current / Target Role Titles
     role_catalog = [
         "AWS Data Engineer", "Azure Data Engineer", "Senior Data Engineer", "Data Engineer",
         "Big Data Engineer", "ETL Developer", "Data Analyst", "Business Analyst",
@@ -245,7 +240,6 @@ def parse_resume_bytes(resume_bytes):
     detected_designation = matched_roles[0] if matched_roles else ""
     suggested_roles = ", ".join(matched_roles[:3]) if matched_roles else ""
 
-    # 6. Extract Current / Last Company
     detected_company = ""
     known_employers = [
         "Infosys", "TCS", "Tata Consultancy Services", "Wipro", "Accenture", "Cognizant",
@@ -265,7 +259,6 @@ def parse_resume_bytes(resume_bytes):
                     detected_company = ln
                     break
 
-    # 7. Extract Preferred Cities Mentioned in Resume
     city_map = {
         "bengaluru": "Bengaluru",
         "bangalore": "Bengaluru",
@@ -285,7 +278,6 @@ def parse_resume_bytes(resume_bytes):
             found_cities.append(norm_c)
     detected_cities = ", ".join(found_cities[:3]) if found_cities else "Bengaluru, Hyderabad"
 
-    # 8. Extract Skills, Degree, Grad Year & Bullet Highlights
     skill_catalog = [
         "python", "java", "c++", "c#", ".net", "javascript", "typescript", "golang",
         "ruby", "php", "scala", "r", "sql", "mysql", "postgresql", "oracle", "mongodb",
@@ -349,21 +341,6 @@ def parse_resume_bytes(resume_bytes):
     }
 
 
-def compute_job_match_score(jd_text, resume_info, roles_list):
-    jd_lower = (jd_text or "").lower()
-    if not jd_lower:
-        return 75
-    user_terms = set(resume_info["skills"])
-    for r in roles_list:
-        for tok in re.findall(r"[a-zA-Z0-9+#.]{2,}", r.lower()):
-            user_terms.add(tok)
-    if not user_terms:
-        return 70
-    matched = sum(1 for t in user_terms if re.search(r"\b" + re.escape(t) + r"\b", jd_lower))
-    ratio = matched / min(len(user_terms), 12)
-    return min(98, max(20, int(round(ratio * 100))))
-
-
 def parse_custom_qa_rules(raw_rules):
     rules = {}
     for line in (raw_rules or "").splitlines():
@@ -376,7 +353,7 @@ def parse_custom_qa_rules(raw_rules):
     return rules
 
 
-# ================= SIGNALS & HUMAN HELPERS =================
+# ================= SIGNALS & STEALTH HUMAN HELPERS =================
 class QuotaExpiredSignal(Exception):
     pass
 
@@ -421,25 +398,34 @@ def simulate_human_reading(driver):
         driver.execute_script(
             f"window.scrollTo({{top: document.body.scrollHeight * {ratio}, behavior: 'smooth'}});"
         )
-        human_sleep(1.3, 2.3)
+        human_sleep(1.2, 2.1)
     driver.execute_script("window.scrollTo({top: 0, behavior: 'smooth'});")
-    human_sleep(0.6, 1.2)
+    human_sleep(0.5, 1.0)
 
 
-def create_chrome_driver():
+def create_stealth_chrome_driver():
     options = webdriver.ChromeOptions()
-    options.add_argument("--start-maximized")
+    real_ua = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    )
+    options.add_argument(f"--user-agent={real_ua}")
     options.add_argument("--disable-blink-features=AutomationControlled")
     options.add_argument("--disable-notifications")
     options.add_argument("--no-sandbox")
     options.add_argument("--disable-dev-shm-usage")
     options.add_argument("--disable-gpu")
     options.add_argument("--disable-extensions")
+    options.add_argument("--lang=en-IN,en")
+    options.add_argument("--window-size=1920,1080")
     options.add_argument("--renderer-process-limit=2")
+
+    options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    options.add_experimental_option("useAutomationExtension", False)
 
     if os.name != "nt":
         options.add_argument("--headless=new")
-        options.add_argument("--window-size=1366,768")
 
     chrome_bin = shutil.which("chromium") or shutil.which("chromium-browser")
     driver_bin = shutil.which("chromedriver")
@@ -447,8 +433,26 @@ def create_chrome_driver():
         options.binary_location = chrome_bin
 
     if driver_bin:
-        return webdriver.Chrome(service=Service(driver_bin), options=options)
-    return webdriver.Chrome(options=options)
+        drv = webdriver.Chrome(service=Service(driver_bin), options=options)
+    else:
+        drv = webdriver.Chrome(options=options)
+
+    try:
+        drv.execute_cdp_cmd(
+            "Page.addScriptToEvaluateOnNewDocument",
+            {
+                "source": """
+                Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+                Object.defineProperty(navigator, 'languages', { get: () => ['en-IN', 'en-US', 'en'] });
+                Object.defineProperty(navigator, 'plugins', { get: () => [1, 2, 3, 4, 5] });
+                window.chrome = { runtime: {} };
+                """
+            },
+        )
+    except Exception:
+        pass
+
+    return drv
 
 
 # ================= SMART RESUME + USER DATA ANSWERING ENGINE =================
@@ -460,7 +464,6 @@ def smart_answer(question_raw, user_data, resume_info, options_list=None):
     opts = [o.strip() for o in (options_list or []) if o.strip()]
     opts_lower = [o.lower() for o in opts]
 
-    # 0. Check User's Learned / Custom Rules First
     for kw, custom_ans in user_data["custom_rules"].items():
         if kw in q or q in kw:
             return custom_ans
@@ -470,7 +473,6 @@ def smart_answer(question_raw, user_data, resume_info, options_list=None):
     first_name = " ".join(parts[:-1]) if len(parts) > 1 else full_name
     last_name = parts[-1] if len(parts) > 1 else ""
 
-    # 1. Identity & Contact
     if "first name" in q or "given name" in q:
         return first_name
     if "last name" in q or "surname" in q or "family name" in q:
@@ -482,14 +484,12 @@ def smart_answer(question_raw, user_data, resume_info, options_list=None):
     if any(k in q for k in ["phone", "mobile", "contact number", "cell", "whatsapp", "telephone"]):
         return user_data["phone"]
 
-    # 2. Company & Role
     if any(k in q for k in ["company", "employer", "organization", "working at", "current org"]):
         return user_data["current_company"] or "Not Applicable"
     if any(k in q for k in ["designation", "job title", "current role", "present role"]):
         if not any(k in q for k in ["describe", "explain", "responsibilities", "about"]):
             return user_data["current_designation"] or (user_data["roles"][0] if user_data["roles"] else "Candidate")
 
-    # 3. Notice Period & Availability
     notice_days = int(user_data["notice_days"])
     if any(k in q for k in ["serving notice", "on notice"]):
         return "Yes" if notice_days > 0 else "No"
@@ -506,7 +506,6 @@ def smart_answer(question_raw, user_data, resume_info, options_list=None):
             return str(notice_days)
         return "Immediate" if notice_days == 0 else f"{notice_days} Days"
 
-    # 4. CTC / Salary / Compensation
     if "negotiable" in q:
         return "Yes"
     if any(k in q for k in ["ctc", "salary", "compensation", "package", "pay", "remuneration"]):
@@ -526,7 +525,6 @@ def smart_answer(question_raw, user_data, resume_info, options_list=None):
             return str(int(target * 100000))
         return str(int(target)) if target.is_integer() else str(target)
 
-    # 5. Work Mode & Location
     if any(k in q for k in ["work mode", "workplace", "work arrangement", "wfo", "wfh", "hybrid", "remote"]):
         if any(k in q for k in ["comfortable", "willing", "open to", "ok with"]):
             return "Yes"
@@ -553,7 +551,6 @@ def smart_answer(question_raw, user_data, resume_info, options_list=None):
                             return o
         return user_data["locations"][0] if user_data["locations"] else "Bengaluru"
 
-    # 6. Education & Graduation Year (Auto-Detected from Resume PDF)
     deg = resume_info["degree"]
     grad_yr = resume_info["grad_year"]
     if any(k in q for k in ["graduation year", "year of passing", "pass out", "passout"]) and grad_yr:
@@ -565,7 +562,6 @@ def smart_answer(question_raw, user_data, resume_info, options_list=None):
                     return o
         return deg
 
-    # 7. Skill-Specific Experience Check Against Resume PDF
     detected_skills = resume_info["skills"]
     matched_skill = next(
         (sk for sk in detected_skills if re.search(r"\b" + re.escape(sk) + r"\b", q)),
@@ -584,7 +580,6 @@ def smart_answer(question_raw, user_data, resume_info, options_list=None):
     if any(k in q for k in ["relevant", "total experience", "overall experience", "years of experience", "work experience", "how many years"]):
         return str(user_data["total_exp"])
 
-    # 8. Tailored Resume-Backed Open-Ended Answers
     if any(k in q for k in ["about yourself", "briefly describe", "summary", "tell us about", "key projects", "why should we hire", "why do you want", "cover letter", "additional information"]):
         top_sk = ", ".join(s.upper() if len(s) <= 3 else s.title() for s in detected_skills[:8])
         role_txt = user_data["current_designation"] or (user_data["roles"][0] if user_data["roles"] else "Professional")
@@ -596,7 +591,6 @@ def smart_answer(question_raw, user_data, resume_info, options_list=None):
             f"Excited to bring strong execution and problem-solving skills to your team."
         )
 
-    # 9. Standard Compliance & Authorization Screening
     if any(k in q for k in ["authorized to work", "legally authorized", "eligible to work", "background check"]):
         return "Yes"
     if ("require" in q and ("sponsor" in q or "visa" in q)) or any(k in q for k in ["disability", "veteran", "criminal", "convicted"]):
@@ -767,7 +761,7 @@ def process_external_ats_tab(driver, main_handle, user_data, resume_info, temp_r
 
 
 # ================= MAIN DYNAMIC APPLICATION LOOP =================
-def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progress_bar, metric_box, table_box, log_box):
+def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progress_bar, metric_box, table_box, log_box, otp_code=""):
     temp_resume_path = ""
     if resume_bytes and resume_name:
         safe_name = f"tmp_{int(time.time())}_{re.sub(r'[^a-zA-Z0-9._-]', '_', resume_name)}"
@@ -776,18 +770,14 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
             f.write(resume_bytes)
 
     resume_info = parse_resume_bytes(resume_bytes)
-    add_log(
-        f"Loaded {user_data['full_name']} | Skills: {len(resume_info['skills'])} | Degree: {resume_info['degree']} | Mode: {user_data['apply_mode']}"
-    )
-
     search_pairs = [(r, loc) for r in user_data["roles"] for loc in user_data["locations"]]
     blacklist_terms = [b.strip().lower() for b in user_data["blacklist"].split(",") if b.strip()]
     if user_data["current_company"].strip():
         blacklist_terms.append(user_data["current_company"].strip().lower())
 
-    driver = create_chrome_driver()
-    st.session_state.active_driver = driver
     session_seen_ids = st.session_state.seen_job_ids
+    pending_q_obj = None
+    waiting_for_otp = False
 
     def refresh_dashboard(banner_msg=""):
         if banner_msg:
@@ -806,6 +796,17 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                 hide_index=True,
             )
         log_box.code("\n".join(st.session_state.logs[-25:]), language="text")
+
+    # Reuse existing driver if resuming from OTP submission
+    if otp_code and st.session_state.active_driver is not None:
+        driver = st.session_state.active_driver
+    else:
+        cleanup_driver()
+        add_log(
+            f"Loaded {user_data['full_name']} | Skills: {len(resume_info['skills'])} | Degree: {resume_info['degree']} | Mode: {user_data['apply_mode']}"
+        )
+        driver = create_stealth_chrome_driver()
+        st.session_state.active_driver = driver
 
     def check_quota_expired():
         body = (driver.find_element(By.TAG_NAME, "body").text or "").lower()
@@ -837,28 +838,60 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
 
     wfh_map = {"Work from Office": "0", "Remote": "2", "Hybrid": "3"}
     wfh_params = "&".join(f"wfhType={wfh_map[m]}" for m in user_data["work_modes"] if m in wfh_map)
-    pending_q_obj = None
 
     try:
-        add_log("Logging in to Naukri...")
-        refresh_dashboard("🔐 Logging in to Naukri...")
-        driver.get("https://www.naukri.com/nlogin/login")
-        human_sleep(4.0, 6.0)
+        if otp_code:
+            add_log("Submitting Naukri OTP...")
+            refresh_dashboard("🔐 Verifying OTP on Naukri...")
+            otp_boxes = [
+                b for b in driver.find_elements(By.CSS_SELECTOR, "input[type='tel'], input[type='number'], input[type='text']")
+                if b.is_displayed()
+            ]
+            if len(otp_boxes) >= 4 and len(otp_code) >= 4:
+                for idx, digit in enumerate(otp_code[:len(otp_boxes)]):
+                    otp_boxes[idx].send_keys(digit)
+                    time.sleep(0.1)
+            elif otp_boxes:
+                type_human(driver, otp_boxes[0], otp_code)
+                otp_boxes[0].send_keys(Keys.RETURN)
+            for btn in driver.find_elements(By.CSS_SELECTOR, "button[type='submit'], button"):
+                if btn.is_displayed() and any(w in (btn.text or "").lower() for w in ["verify", "submit", "login", "continue"]):
+                    driver.execute_script("arguments[0].click();", btn)
+                    break
+            human_sleep(6.0, 8.0)
+        else:
+            add_log("Opening Naukri login page...")
+            refresh_dashboard("🔐 Logging in to Naukri...")
+            driver.get("https://www.naukri.com/nlogin/login")
+            human_sleep(4.0, 6.0)
 
-        for box in driver.find_elements(By.CSS_SELECTOR, "input#usernameField, input[placeholder*='Email ID'], input[type='text']"):
-            if box.is_displayed():
-                type_human(driver, box, user_data["email"])
-                break
+            for box in driver.find_elements(By.CSS_SELECTOR, "input#usernameField, input[placeholder*='Email ID'], input[type='text']"):
+                if box.is_displayed():
+                    type_human(driver, box, user_data["email"])
+                    break
 
-        for box in driver.find_elements(By.CSS_SELECTOR, "input#passwordField, input[type='password']"):
-            if box.is_displayed():
-                type_human(driver, box, user_data["password"])
-                box.send_keys(Keys.RETURN)
-                break
+            for box in driver.find_elements(By.CSS_SELECTOR, "input#passwordField, input[type='password']"):
+                if box.is_displayed():
+                    type_human(driver, box, user_data["password"])
+                    box.send_keys(Keys.RETURN)
+                    break
 
-        add_log("Waiting 18 seconds for login session verification...")
-        refresh_dashboard("⏳ Verifying login session...")
-        human_sleep(16.0, 20.0)
+            add_log("Waiting 10 seconds to verify login...")
+            refresh_dashboard("⏳ Verifying Naukri login...")
+            human_sleep(9.0, 11.0)
+
+            login_body = (driver.find_element(By.TAG_NAME, "body").text or "").lower()
+            if any(w in login_body for w in ["enter otp", "one time password", "verification code", "verify your email", "verify mobile"]):
+                waiting_for_otp = True
+                add_log("⏸️ Naukri requested OTP verification for cloud login. Please enter OTP above!")
+                st.session_state.pending_otp = True
+                st.session_state.saved_user_payload = user_data
+                st.rerun()
+
+            if "nlogin/login" in driver.current_url.lower():
+                add_log("⚠️ Still on login page — please verify your Naukri Email/Password are correct.")
+            else:
+                add_log(f"✅ Login session active ({driver.title[:45]}).")
 
         for loop_idx, (role, city) in enumerate(search_pairs, start=1):
             if st.session_state.applied_count >= user_data["max_jobs"]:
@@ -876,19 +909,21 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
             add_log(f"[Loop {loop_idx}/{len(search_pairs)}] Searching '{role}' in '{city}'...")
             refresh_dashboard(f"🔎 Loop {loop_idx}/{len(search_pairs)}: Searching {role} in {city}...")
             driver.get(search_url)
-            human_sleep(5.0, 7.5)
+            human_sleep(5.5, 7.5)
             check_quota_expired()
 
             try:
-                WebDriverWait(driver, 12).until(
-                    EC.presence_of_element_located((By.CSS_SELECTOR, "div.srp-jobtuple-wrapper, article.jobTuple, div.cust-job-tuple"))
+                WebDriverWait(driver, 14).until(
+                    EC.presence_of_element_located(
+                        (By.CSS_SELECTOR, "div[data-job-id], div.srp-jobtuple-wrapper, div.cust-job-tuple, article.jobTuple, a.title, a[href*='job-listings']")
+                    )
                 )
             except TimeoutException:
-                add_log(f"No listings found for '{role}' in '{city}'.")
+                add_log(f"No job cards loaded for '{role}' in '{city}' (Page: {driver.title[:40]}).")
                 refresh_dashboard()
                 continue
 
-            cards = driver.find_elements(By.CSS_SELECTOR, "div.srp-jobtuple-wrapper, article.jobTuple, div.cust-job-tuple")
+            cards = driver.find_elements(By.CSS_SELECTOR, "div[data-job-id], div.srp-jobtuple-wrapper, div.cust-job-tuple, article.jobTuple")
             extracted_jobs = []
             for c in cards:
                 try:
@@ -898,19 +933,34 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                         continue
                     href = links[0].get_attribute("href") or ""
                     title = (links[0].text or "").strip()
-                    comp_el = c.find_elements(By.CSS_SELECTOR, "a.comp-name, span.comp-name")
+                    comp_el = c.find_elements(By.CSS_SELECTOR, "a.comp-name, span.comp-name, a[class*='comp-name']")
                     company = comp_el[0].text.strip() if comp_el else "Company"
                     exp_el = c.find_elements(By.CSS_SELECTOR, "span.expwdth, span[class*='exp']")
                     exp_str = exp_el[0].text.strip() if exp_el else ""
                     if not jid:
                         m = re.search(r"-(\d{10,14})(?:\?|$)", href)
                         jid = m.group(1) if m else href
-                    if jid not in session_seen_ids:
+                    if jid and jid not in session_seen_ids:
                         extracted_jobs.append((jid, title, company, exp_str, href))
                 except Exception:
                     continue
 
-            add_log(f"Found {len(extracted_jobs)} new jobs for '{role}' in '{city}'.")
+            # Fallback direct link scan if card wrapper class changed
+            if not extracted_jobs:
+                for lk in driver.find_elements(By.CSS_SELECTOR, "a.title, a[href*='job-listings']"):
+                    try:
+                        href = lk.get_attribute("href") or ""
+                        title = (lk.text or "").strip()
+                        if not href or not title:
+                            continue
+                        m = re.search(r"-(\d{10,14})(?:\?|$)", href)
+                        jid = m.group(1) if m else href
+                        if jid not in session_seen_ids:
+                            extracted_jobs.append((jid, title, "Company", "", href))
+                    except Exception:
+                        continue
+
+            add_log(f"Found {len(extracted_jobs)} jobs for '{role}' in '{city}'.")
             refresh_dashboard()
 
             for jid, title, company, exp_str, url in extracted_jobs:
@@ -919,11 +969,11 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
 
                 if any(b in company.lower() for b in blacklist_terms):
                     session_seen_ids.add(jid)
-                    add_log(f"Skipped (Blacklisted / Current Company): {company}")
+                    add_log(f"Skipped (Excluded Company): {company}")
                     refresh_dashboard()
                     continue
 
-                if not is_exp_within_user_range(exp_str):
+                if exp_str and not is_exp_within_user_range(exp_str):
                     session_seen_ids.add(jid)
                     add_log(f"Skipped (Exp {exp_str} outside {user_data['min_exp_filter']}-{user_data['max_exp_filter']} yrs): {title}")
                     refresh_dashboard()
@@ -932,14 +982,6 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                 try:
                     driver.get(url)
                     simulate_human_reading(driver)
-
-                    jd_body = driver.find_element(By.TAG_NAME, "body").text or ""
-                    match_score = compute_job_match_score(jd_body, resume_info, user_data["roles"])
-                    if match_score < user_data["min_match"]:
-                        session_seen_ids.add(jid)
-                        add_log(f"Skipped (Match {match_score}% < {user_data['min_match']}%): {title} @ {company}")
-                        refresh_dashboard()
-                        continue
 
                     if is_job_applied():
                         session_seen_ids.add(jid)
@@ -968,7 +1010,7 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                             continue
 
                         main_tab = driver.current_window_handle
-                        add_log(f"Opening External Site ({match_score}% Match): {title} @ {company}")
+                        add_log(f"Opening External Site: {title} @ {company}")
                         refresh_dashboard(f"🌐 External Site Apply: {title} @ {company}...")
                         driver.execute_script("arguments[0].click();", ext_btn)
                         human_sleep(3.0, 4.5)
@@ -985,7 +1027,6 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                                     "Job Title": title,
                                     "Company": company,
                                     "City": city,
-                                    "Match": f"{match_score}%",
                                     "Applied At": time.strftime("%H:%M:%S"),
                                 }
                             )
@@ -993,7 +1034,7 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                         else:
                             add_log(f"ℹ️ {ext_status}: {title} @ {company}")
                         refresh_dashboard()
-                        human_sleep(10.0, 18.0)
+                        human_sleep(10.0, 16.0)
                         continue
 
                     # CASE B: NAUKRI DIRECT APPLY + CHATBOT
@@ -1001,7 +1042,7 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                         session_seen_ids.add(jid)
                         continue
 
-                    add_log(f"Applying Direct ({match_score}% Match): {title} @ {company}")
+                    add_log(f"Applying Direct: {title} @ {company}")
                     refresh_dashboard(f"📝 Applying to {title} @ {company}...")
                     driver.execute_script("arguments[0].click();", direct_btn)
                     human_sleep(2.5, 4.0)
@@ -1085,7 +1126,6 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                                 "Job Title": title,
                                 "Company": company,
                                 "City": city,
-                                "Match": f"{match_score}%",
                                 "Applied At": time.strftime("%H:%M:%S"),
                             }
                         )
@@ -1093,7 +1133,7 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                         refresh_dashboard()
 
                     refresh_dashboard("☕ Cooldown pause before next job...")
-                    human_sleep(14.0, 24.0)
+                    human_sleep(12.0, 20.0)
 
                 except UnknownQuestionSignal as uq:
                     pending_q_obj = {
@@ -1115,7 +1155,7 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
             if pending_q_obj:
                 break
 
-        if not pending_q_obj:
+        if not pending_q_obj and not waiting_for_otp:
             add_log(f"Completed! Total jobs applied: {st.session_state.applied_count}")
             refresh_dashboard(f"✅ Completed! Applied to {st.session_state.applied_count} jobs.")
 
@@ -1123,7 +1163,8 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
         add_log(f"🛑 {qe}")
         refresh_dashboard(f"🛑 {qe}")
     finally:
-        cleanup_driver()
+        if not waiting_for_otp:
+            cleanup_driver()
         if temp_resume_path and os.path.exists(temp_resume_path):
             try:
                 os.remove(temp_resume_path)
@@ -1142,18 +1183,36 @@ st.markdown(
     <div class="hero-card">
         <div class="hero-title">🚀 AutoApply AI — 1-Upload Smart Job Copilot</div>
         <div class="hero-sub">
-            Just upload your Resume PDF — everything auto-fills in 1 second. Edit any field if needed, enter your Naukri password &amp; Expected CTC, and launch!
+            Upload your Resume PDF to auto-fill everything in 1 second. Runs in the background on our cloud server — watch live progress in the Logs &amp; Report tabs below.
         </div>
         <div class="step-row">
             <span class="step-pill">📄 1. Upload Resume PDF (Auto-Fills Form)</span>
             <span class="step-pill">✏️ 2. Review / Edit Any Detail</span>
             <span class="step-pill">🌐 3. Applies to Naukri + External Sites</span>
-            <span class="step-pill">❓ Asks You If Any New Question Appears</span>
+            <span class="step-pill">❓ Asks You If OTP or New Question Appears</span>
         </div>
     </div>
     """,
     unsafe_allow_html=True,
 )
+
+# ================= OTP PROMPT (IF NAUKRI ASKS FOR LOGIN OTP) =================
+if st.session_state.pending_otp:
+    with st.container(border=True):
+        st.warning("🔐 **Naukri Login OTP Required** — Check your email/SMS for the Naukri verification code.")
+        otp_c1, otp_c2 = st.columns([2, 1])
+        with otp_c1:
+            entered_otp = st.text_input("Enter Naukri OTP:", key="naukri_otp_box", placeholder="e.g. 123456")
+        with otp_c2:
+            st.write("")
+            st.write("")
+            if st.button("✅ Verify OTP & Continue", type="primary", use_container_width=True):
+                if entered_otp.strip():
+                    st.session_state.pending_otp = False
+                    st.session_state["submitted_otp_code"] = entered_otp.strip()
+                    st.rerun()
+                else:
+                    st.error("Please enter the OTP code.")
 
 # ================= HUMAN-IN-THE-LOOP UNKNOWN QUESTION PROMPT =================
 if st.session_state.pending_question:
@@ -1208,11 +1267,11 @@ with st.container(border=True):
         if st.button("⏹️ Stop Bot", use_container_width=True):
             cleanup_driver()
             st.session_state.pending_question = None
+            st.session_state.pending_otp = False
             st.session_state.auto_resume_now = False
             add_log("⏹️ Bot stopped manually by user.")
             st.session_state.status_banner = "⏹️ Bot stopped manually."
 
-# Trigger Instant Auto-Fill When Resume PDF Is Uploaded
 if uploaded_resume is not None:
     pdf_bytes = uploaded_resume.getvalue()
     pdf_hash = hashlib.md5(pdf_bytes).hexdigest()
@@ -1243,10 +1302,9 @@ if uploaded_resume is not None:
         st.session_state.parsed_resume_hash = pdf_hash
         st.success(
             f"✅ Resume parsed! Auto-filled details & {len(parsed['skills'])} skills below. "
-            f"Please review/edit any field if needed, enter your Naukri Password & Expected CTC, and click Start!"
+            f"Edit any field if needed, enter your Naukri Password & Expected CTC, and click Start!"
         )
 
-# Trigger Instant Auto-Fill When Saved .json Profile Is Uploaded
 if saved_profile_file is not None:
     raw_bytes = saved_profile_file.getvalue()
     file_hash = hashlib.md5(raw_bytes).hexdigest()
@@ -1274,7 +1332,6 @@ if saved_profile_file is not None:
                 st.session_state.inp_freshness = loaded["freshness"]
             if loaded.get("apply_mode") in ["All Jobs (Naukri Direct + External Sites)", "Naukri Direct Only", "External Sites Only"]:
                 st.session_state.inp_apply_mode = loaded["apply_mode"]
-            st.session_state.inp_min_match = max(0, min(90, int(loaded.get("min_match", 0))))
             st.session_state.inp_blacklist = str(loaded.get("blacklist", ""))
             st.session_state.inp_max_jobs = max(1, min(25, int(loaded.get("max_jobs", 10))))
             st.session_state.inp_custom_qa = str(loaded.get("custom_qa", ""))
@@ -1323,7 +1380,7 @@ with col2:
 
 with col3:
     with st.container(border=True):
-        st.markdown('<div class="card-header">3. Job Search &amp; Copilot Filters</div>', unsafe_allow_html=True)
+        st.markdown('<div class="card-header">3. Job Search Filters</div>', unsafe_allow_html=True)
         st.markdown('<div class="card-hint">Edit roles/cities or adjust filters anytime</div>', unsafe_allow_html=True)
         roles_input = st.text_input("Target Job Roles *", key="inp_roles", placeholder="e.g. Data Engineer, AWS Data Engineer")
         locations_input = st.text_input("Preferred Cities *", key="inp_locations", placeholder="e.g. Bengaluru, Hyderabad")
@@ -1339,7 +1396,6 @@ with col3:
         )
         work_modes = st.multiselect("Work Mode", ["Hybrid", "Remote", "Work from Office"], key="inp_work_modes")
         job_freshness = st.selectbox("Posted Within", ["Past 24 Hours", "Past 3 Days", "Past 7 Days"], key="inp_freshness")
-        min_match = st.slider("Min Resume Match Score (%)", min_value=0, max_value=90, step=10, key="inp_min_match")
         max_jobs = st.slider("Max Applications Per Run", min_value=1, max_value=25, key="inp_max_jobs")
 
 with st.expander("🧠 Custom Q&A Rules & Excluded Companies (Auto-updated when you answer new questions)"):
@@ -1382,7 +1438,6 @@ export_data = {
     "work_modes": work_modes,
     "freshness": job_freshness,
     "apply_mode": apply_mode,
-    "min_match": int(min_match),
     "blacklist": blacklist_input.strip(),
     "max_jobs": int(max_jobs),
     "custom_qa": custom_qa_text,
@@ -1415,7 +1470,14 @@ with met_col:
     metric_placeholder = st.empty()
     metric_placeholder.metric("Applications Submitted", f"{st.session_state.applied_count} / {max_jobs}")
 
-tab_report, tab_logs = st.tabs(["📊 Applied Jobs Report", "🖥️ Live Execution Logs"])
+tab_logs, tab_report = st.tabs(["🖥️ Live Execution Logs", "📊 Applied Jobs Report"])
+
+with tab_logs:
+    log_placeholder = st.empty()
+    log_placeholder.code(
+        "\n".join(st.session_state.logs[-25:]) if st.session_state.logs else "Ready. Upload Resume PDF above to auto-fill, then click Start.",
+        language="text",
+    )
 
 with tab_report:
     table_placeholder = st.empty()
@@ -1431,14 +1493,21 @@ with tab_report:
     else:
         table_placeholder.info("Submitted jobs (Naukri Direct & External ATS) will appear here in real time.")
 
-with tab_logs:
-    log_placeholder = st.empty()
-    log_placeholder.code(
-        "\n".join(st.session_state.logs[-25:]) if st.session_state.logs else "Ready. Upload Resume PDF above to auto-fill, then click Start.",
-        language="text",
+# ================= EXECUTION TRIGGER =================
+submitted_otp = st.session_state.pop("submitted_otp_code", "")
+if submitted_otp and st.session_state.saved_user_payload:
+    run_dynamic_job_loop(
+        st.session_state.saved_user_payload,
+        active_resume_bytes,
+        active_resume_name,
+        status_placeholder,
+        progress_placeholder,
+        metric_placeholder,
+        table_placeholder,
+        log_placeholder,
+        otp_code=submitted_otp,
     )
 
-# ================= EXECUTION TRIGGER =================
 if st.session_state.auto_resume_now and st.session_state.saved_user_payload:
     st.session_state.auto_resume_now = False
     run_dynamic_job_loop(
@@ -1485,6 +1554,7 @@ if start_btn:
         st.session_state.applied_records = []
         st.session_state.seen_job_ids = set()
         st.session_state.pending_question = None
+        st.session_state.pending_otp = False
 
         user_payload = {
             "full_name": full_name.strip(),
@@ -1502,9 +1572,8 @@ if start_btn:
             "min_exp_filter": int(min_exp_filter),
             "max_exp_filter": int(max_exp_filter),
             "work_modes": work_modes,
-            "job_age_days": freshness_map.get(job_freshness, "1"),
+            "job_age_days": freshness_map.get(job_freshness, "7"),
             "apply_mode": apply_mode,
-            "min_match": int(min_match),
             "blacklist": blacklist_input.strip(),
             "custom_rules": parse_custom_qa_rules(custom_qa_text),
             "max_jobs": int(max_jobs),
