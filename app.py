@@ -16,40 +16,112 @@ from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support.ui import Select, WebDriverWait
 
 # ================= PAGE CONFIG =================
 st.set_page_config(
-    page_title="AutoApply AI — Automated Job Application Portal",
+    page_title="AutoApply AI — Smart Job Copilot",
     page_icon="🚀",
     layout="wide",
+    initial_sidebar_state="collapsed",
 )
 
-# ================= DEFAULT WIDGET STATE =================
+# ================= MODERN UI STYLING =================
+st.markdown(
+    """
+    <style>
+    .block-container {
+        padding-top: 1.4rem;
+        padding-bottom: 2.5rem;
+        max-width: 1240px;
+    }
+    .hero-card {
+        background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 52%, #2563eb 100%);
+        padding: 1.55rem 2rem;
+        border-radius: 16px;
+        color: #ffffff;
+        margin-bottom: 1.15rem;
+        box-shadow: 0 10px 25px rgba(37, 99, 235, 0.18);
+    }
+    .hero-title {
+        font-size: 1.8rem;
+        font-weight: 800;
+        margin: 0 0 0.3rem 0;
+        letter-spacing: -0.02em;
+    }
+    .hero-sub {
+        font-size: 0.94rem;
+        color: #dbeafe;
+        margin: 0 0 0.85rem 0;
+    }
+    .step-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 0.55rem;
+    }
+    .step-pill {
+        background: rgba(255, 255, 255, 0.14);
+        border: 1px solid rgba(255, 255, 255, 0.25);
+        padding: 0.28rem 0.75rem;
+        border-radius: 999px;
+        font-size: 0.8rem;
+        font-weight: 600;
+        color: #ffffff;
+    }
+    .card-header {
+        font-size: 1.04rem;
+        font-weight: 700;
+        margin-bottom: 0.15rem;
+        color: #1e3a8a;
+    }
+    .card-hint {
+        font-size: 0.79rem;
+        color: #64748b;
+        margin-bottom: 0.75rem;
+    }
+    div[data-testid="stFormSubmitButton"] > button {
+        background: linear-gradient(90deg, #2563eb 0%, #1d4ed8 100%);
+        color: #ffffff;
+        font-weight: 700;
+        font-size: 1.02rem;
+        border: none;
+        border-radius: 10px;
+        padding: 0.65rem 1.2rem;
+        box-shadow: 0 4px 14px rgba(37, 99, 235, 0.25);
+    }
+    div[data-testid="stFormSubmitButton"] > button:hover {
+        background: linear-gradient(90deg, #1d4ed8 0%, #1e40af 100%);
+        color: #ffffff;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+# ================= SESSION STATE INIT =================
 FORM_DEFAULTS = {
     "inp_full_name": "",
     "inp_email": "",
     "inp_password": "",
     "inp_phone": "",
+    "inp_linkedin": "",
+    "inp_github": "",
     "inp_current_company": "",
-    "inp_previous_company": "",
     "inp_current_designation": "",
     "inp_total_exp": 0,
-    "inp_relevant_exp": 0,
     "inp_current_ctc": "",
     "inp_expected_ctc": "",
+    "inp_notice_days": 0,
     "inp_roles": "",
     "inp_locations": "",
     "inp_min_exp": 0,
     "inp_max_exp": 5,
     "inp_work_modes": ["Hybrid", "Remote"],
     "inp_freshness": "Past 24 Hours",
-    "inp_notice_days": 0,
-    "inp_lwd": "",
+    "inp_apply_mode": "All Jobs (Naukri Direct + External Sites)",
+    "inp_min_match": 0,
+    "inp_blacklist": "",
     "inp_max_jobs": 10,
-    "inp_degree": "",
-    "inp_grad_year": "",
-    "inp_headless": True,
     "inp_custom_qa": "",
 }
 
@@ -67,6 +139,10 @@ for key, default in {
     "loaded_profile_hash": "",
     "saved_resume_bytes": None,
     "saved_resume_name": "",
+    "seen_job_ids": set(),
+    "pending_question": None,
+    "auto_resume_now": False,
+    "saved_user_payload": None,
 }.items():
     if key not in st.session_state:
         st.session_state[key] = default
@@ -88,22 +164,31 @@ def add_log(msg):
     st.session_state.logs.append(f"[{ts}] {msg}")
 
 
-# ================= UNIVERSAL RESUME PARSER =================
-def parse_uploaded_resume(file_path):
+# ================= DEEP RESUME PARSER =================
+def parse_resume_bytes(resume_bytes):
     raw_text = ""
-    if file_path and os.path.exists(file_path):
+    if resume_bytes:
+        tmp_path = os.path.join(os.getcwd(), f"parse_{int(time.time() * 1000)}.pdf")
         try:
-            from pypdf import PdfReader
-            reader = PdfReader(file_path)
-            raw_text = "\n".join(page.extract_text() or "" for page in reader.pages)
-        except Exception:
+            with open(tmp_path, "wb") as f:
+                f.write(resume_bytes)
             try:
+                from pypdf import PdfReader
+                reader = PdfReader(tmp_path)
+                raw_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+            except Exception:
                 import PyPDF2
-                with open(file_path, "rb") as f:
+                with open(tmp_path, "rb") as f:
                     reader = PyPDF2.PdfReader(f)
                     raw_text = "\n".join(page.extract_text() or "" for page in reader.pages)
-            except Exception:
-                raw_text = ""
+        except Exception:
+            raw_text = ""
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except Exception:
+                    pass
 
     lower_text = raw_text.lower()
 
@@ -113,13 +198,13 @@ def parse_uploaded_resume(file_path):
         "nosql", "snowflake", "redshift", "bigquery", "pyspark", "spark", "hadoop",
         "hive", "kafka", "airflow", "databricks", "etl", "elt", "data warehouse",
         "data modeling", "pandas", "numpy", "power bi", "tableau", "excel",
-        "aws", "s3", "glue", "lambda", "ec2", "step functions", "azure",
-        "data factory", "synapse", "adls", "gcp", "react", "angular", "vue",
+        "aws", "s3", "glue", "lambda", "ec2", "emr", "athena", "step functions",
+        "azure", "data factory", "synapse", "adls", "gcp", "react", "angular", "vue",
         "node", "express", "django", "flask", "fastapi", "spring boot", "rest api",
         "graphql", "html", "css", "docker", "kubernetes", "jenkins", "terraform",
         "git", "github", "ci/cd", "linux", "selenium", "playwright", "cypress",
         "testng", "junit", "jira", "postman", "sap", "salesforce", "servicenow",
-        "machine learning", "deep learning", "nlp", "tensorflow", "pytorch",
+        "machine learning", "deep learning", "nlp", "tensorflow", "pytorch", "genai",
     ]
     detected_skills = [
         sk for sk in skill_catalog if re.search(r"\b" + re.escape(sk) + r"\b", lower_text)
@@ -145,13 +230,42 @@ def parse_uploaded_resume(file_path):
     years = re.findall(r"\b(20[1-2][0-9])\b", raw_text)
     detected_grad_year = max(years) if years else ""
 
+    linkedin_m = re.search(r"(https?://(?:www\.)?linkedin\.com/in/[a-zA-Z0-9_-]+/?)", raw_text, re.I)
+    github_m = re.search(r"(https?://(?:www\.)?github\.com/[a-zA-Z0-9_-]+/?)", raw_text, re.I)
+
+    # Extract meaningful resume bullet lines for tailored open-ended answers
+    clean_lines = [
+        ln.strip("•-* \t")
+        for ln in raw_text.splitlines()
+        if 35 <= len(ln.strip()) <= 220 and not re.search(r"(@|linkedin\.com|github\.com|\+91)", ln.lower())
+    ]
+    highlights = " ".join(clean_lines[:2]) if clean_lines else ""
+
     return {
         "raw_text": raw_text,
         "lower_text": lower_text,
         "skills": detected_skills,
         "degree": detected_degree,
         "grad_year": detected_grad_year,
+        "linkedin": linkedin_m.group(1) if linkedin_m else "",
+        "github": github_m.group(1) if github_m else "",
+        "highlights": highlights,
     }
+
+
+def compute_job_match_score(jd_text, resume_info, roles_list):
+    jd_lower = (jd_text or "").lower()
+    if not jd_lower:
+        return 75
+    user_terms = set(resume_info["skills"])
+    for r in roles_list:
+        for tok in re.findall(r"[a-zA-Z0-9+#.]{2,}", r.lower()):
+            user_terms.add(tok)
+    if not user_terms:
+        return 70
+    matched = sum(1 for t in user_terms if re.search(r"\b" + re.escape(t) + r"\b", jd_lower))
+    ratio = matched / min(len(user_terms), 12)
+    return min(98, max(20, int(round(ratio * 100))))
 
 
 def parse_custom_qa_rules(raw_rules):
@@ -166,9 +280,19 @@ def parse_custom_qa_rules(raw_rules):
     return rules
 
 
-# ================= HUMAN-PACED BROWSER HELPERS =================
+# ================= SIGNALS & HUMAN HELPERS =================
 class QuotaExpiredSignal(Exception):
     pass
+
+
+class UnknownQuestionSignal(Exception):
+    def __init__(self, question, options, job_title, company, url):
+        super().__init__(question)
+        self.question = question
+        self.options = options or []
+        self.job_title = job_title
+        self.company = company
+        self.url = url
 
 
 def human_sleep(min_sec, max_sec):
@@ -183,9 +307,9 @@ def type_human(driver, element, text):
     for idx, ch in enumerate(str(text)):
         element.send_keys(ch)
         if idx > 0 and idx % random.randint(5, 9) == 0:
-            time.sleep(random.uniform(0.12, 0.24))
+            time.sleep(random.uniform(0.10, 0.22))
         else:
-            time.sleep(random.uniform(0.03, 0.08))
+            time.sleep(random.uniform(0.02, 0.07))
     driver.execute_script(
         """
         arguments[0].dispatchEvent(new Event('input', { bubbles: true }));
@@ -201,12 +325,12 @@ def simulate_human_reading(driver):
         driver.execute_script(
             f"window.scrollTo({{top: document.body.scrollHeight * {ratio}, behavior: 'smooth'}});"
         )
-        human_sleep(1.6, 2.8)
+        human_sleep(1.3, 2.3)
     driver.execute_script("window.scrollTo({top: 0, behavior: 'smooth'});")
-    human_sleep(0.8, 1.5)
+    human_sleep(0.6, 1.2)
 
 
-def create_chrome_driver(headless):
+def create_chrome_driver():
     options = webdriver.ChromeOptions()
     options.add_argument("--start-maximized")
     options.add_argument("--disable-blink-features=AutomationControlled")
@@ -217,7 +341,7 @@ def create_chrome_driver(headless):
     options.add_argument("--disable-extensions")
     options.add_argument("--renderer-process-limit=2")
 
-    if headless:
+    if os.name != "nt":
         options.add_argument("--headless=new")
         options.add_argument("--window-size=1366,768")
 
@@ -231,14 +355,18 @@ def create_chrome_driver(headless):
     return webdriver.Chrome(options=options)
 
 
-# ================= DYNAMIC SMART ANSWERING ENGINE =================
+# ================= SMART RESUME + USER DATA ANSWERING ENGINE =================
 def smart_answer(question_raw, user_data, resume_info, options_list=None, is_date=False):
-    q = question_raw.strip().lower()
+    q = re.sub(r"\s+", " ", (question_raw or "")).strip().lower()
+    if not q:
+        return None
+
     opts = [o.strip() for o in (options_list or []) if o.strip()]
     opts_lower = [o.lower() for o in opts]
 
+    # 0. Check User's Learned / Custom Rules First
     for kw, custom_ans in user_data["custom_rules"].items():
-        if kw in q:
+        if kw in q or q in kw:
             return custom_ans
 
     full_name = user_data["full_name"].strip()
@@ -246,39 +374,36 @@ def smart_answer(question_raw, user_data, resume_info, options_list=None, is_dat
     first_name = " ".join(parts[:-1]) if len(parts) > 1 else full_name
     last_name = parts[-1] if len(parts) > 1 else ""
 
+    # 1. Identity & Social Links (User Input + Resume Auto-Extracted)
     if "first name" in q or "given name" in q:
         return first_name
     if "last name" in q or "surname" in q or "family name" in q:
         return last_name
-    if any(k in q for k in ["full name", "your name", "candidate name"]):
+    if any(k in q for k in ["full name", "your name", "candidate name", "legal name"]):
         return full_name
     if "email" in q or "e-mail" in q:
         return user_data["email"]
-    if any(k in q for k in ["phone", "mobile", "contact number", "cell", "whatsapp"]):
+    if any(k in q for k in ["phone", "mobile", "contact number", "cell", "whatsapp", "telephone"]):
         return user_data["phone"]
+    if "linkedin" in q:
+        return user_data["linkedin"] or resume_info["linkedin"] or "https://www.linkedin.com"
+    if any(k in q for k in ["github", "portfolio", "website", "blog"]):
+        return user_data["github"] or resume_info["github"] or user_data["linkedin"] or resume_info["linkedin"] or "Not Applicable"
 
-    if any(k in q for k in ["previous company", "past company", "earlier company", "last company"]):
-        return user_data["previous_company"] or user_data["current_company"]
+    # 2. Company & Role
     if any(k in q for k in ["company", "employer", "organization", "working at", "current org"]):
         return user_data["current_company"] or "Not Applicable"
     if any(k in q for k in ["designation", "job title", "current role", "present role"]):
         if not any(k in q for k in ["describe", "explain", "responsibilities", "about"]):
-            return user_data["current_designation"]
+            return user_data["current_designation"] or (user_data["roles"][0] if user_data["roles"] else "Candidate")
 
-    if any(k in q for k in ["lwd", "last working day", "last working date", "relieving date", "exit date"]):
-        if user_data["lwd"]:
-            if is_date and "/" in user_data["lwd"]:
-                d_parts = user_data["lwd"].split("/")
-                if len(d_parts) == 3:
-                    return f"{d_parts[2]}-{d_parts[1]}-{d_parts[0]}"
-            return user_data["lwd"]
-
+    # 3. Notice Period & Availability
     notice_days = int(user_data["notice_days"])
     if any(k in q for k in ["serving notice", "on notice"]):
         return "Yes" if notice_days > 0 else "No"
     if any(k in q for k in ["immediate joiner", "join immediately", "available immediately"]):
         return "Yes" if notice_days <= 15 else "No"
-    if any(k in q for k in ["notice", "how soon", "joining time", "days to join"]):
+    if any(k in q for k in ["notice", "how soon", "joining time", "days to join", "availability"]):
         if opts:
             prefs = ["immediate", "0", "15"] if notice_days == 0 else [str(notice_days), "30", "15", "60"]
             for p in prefs:
@@ -289,13 +414,14 @@ def smart_answer(question_raw, user_data, resume_info, options_list=None, is_dat
             return str(notice_days)
         return "Immediate" if notice_days == 0 else f"{notice_days} Days"
 
+    # 4. CTC / Salary / Compensation
     if "negotiable" in q:
         return "Yes"
     if any(k in q for k in ["ctc", "salary", "compensation", "package", "pay", "remuneration"]):
         is_curr = any(k in q for k in ["current", "present", "last drawn", "existing", "fixed"])
         raw_val = user_data["current_ctc"] if is_curr else user_data["expected_ctc"]
         if not raw_val:
-            return None
+            return "0" if is_curr else None
         target = float(raw_val)
         if opts:
             for o in opts:
@@ -308,6 +434,7 @@ def smart_answer(question_raw, user_data, resume_info, options_list=None, is_dat
             return str(int(target * 100000))
         return str(int(target)) if target.is_integer() else str(target)
 
+    # 5. Work Mode & Location
     if any(k in q for k in ["work mode", "workplace", "work arrangement", "wfo", "wfh", "hybrid", "remote"]):
         if any(k in q for k in ["comfortable", "willing", "open to", "ok with"]):
             return "Yes"
@@ -318,10 +445,13 @@ def smart_answer(question_raw, user_data, resume_info, options_list=None, is_dat
                         return o
         return user_data["work_modes"][0] if user_data["work_modes"] else "Hybrid"
 
-    if any(k in q for k in ["relocate", "relocation", "commute"]):
+    if any(k in q for k in ["relocate", "relocation", "commute", "travel"]):
         return "Yes"
 
-    if any(k in q for k in ["location", "city", "residing", "based out"]):
+    if any(k in q for k in ["country"]):
+        return "India"
+
+    if any(k in q for k in ["location", "city", "residing", "based out", "address"]):
         if opts:
             for loc in user_data["locations"]:
                 aliases = ["bengaluru", "bangalore"] if loc.lower() in ("bengaluru", "bangalore") else [loc.lower()]
@@ -329,10 +459,11 @@ def smart_answer(question_raw, user_data, resume_info, options_list=None, is_dat
                     for o in opts:
                         if a in o.lower():
                             return o
-        return user_data["locations"][0] if user_data["locations"] else ""
+        return user_data["locations"][0] if user_data["locations"] else "Bengaluru"
 
-    deg = user_data["degree"] or resume_info["degree"]
-    grad_yr = user_data["grad_year"] or resume_info["grad_year"]
+    # 6. Education & Graduation Year (Auto-Detected from Resume PDF)
+    deg = resume_info["degree"]
+    grad_yr = resume_info["grad_year"]
     if any(k in q for k in ["graduation year", "year of passing", "pass out", "passout"]) and grad_yr:
         return grad_yr
     if any(k in q for k in ["qualification", "degree", "education"]) and deg:
@@ -342,6 +473,7 @@ def smart_answer(question_raw, user_data, resume_info, options_list=None, is_dat
                     return o
         return deg
 
+    # 7. Skill-Specific Experience Check Against Resume PDF
     detected_skills = resume_info["skills"]
     matched_skill = next(
         (sk for sk in detected_skills if re.search(r"\b" + re.escape(sk) + r"\b", q)),
@@ -350,33 +482,208 @@ def smart_answer(question_raw, user_data, resume_info, options_list=None, is_dat
     if matched_skill:
         if opts_lower and set(opts_lower) <= {"yes", "no"}:
             return "Yes"
-        return str(user_data["relevant_exp"] or user_data["total_exp"])
-
-    if "relevant" in q and ("experience" in q or "years" in q):
-        return str(user_data["relevant_exp"] or user_data["total_exp"])
-    if any(k in q for k in ["total experience", "overall experience", "years of experience", "work experience", "how many years"]):
         return str(user_data["total_exp"])
 
-    if any(k in q for k in ["about yourself", "briefly describe", "summary", "tell us about", "key projects"]):
+    # If question asks about years of experience in a specific tech NOT found in resume
+    if ("years" in q or "experience" in q) and any(w in q for w in ["in ", "with ", "on "]):
+        if not any(g in q for g in ["total", "overall", "relevant", "work experience", "years of experience"]):
+            if resume_info["skills"]:
+                return "0"
+
+    if any(k in q for k in ["relevant", "total experience", "overall experience", "years of experience", "work experience", "how many years"]):
+        return str(user_data["total_exp"])
+
+    # 8. Tailored Resume-Backed Open-Ended Answers (Cover Letter / Why Hire You / Summary)
+    if any(k in q for k in ["about yourself", "briefly describe", "summary", "tell us about", "key projects", "why should we hire", "why do you want", "cover letter", "additional information"]):
         top_sk = ", ".join(s.upper() if len(s) <= 3 else s.title() for s in detected_skills[:8])
         role_txt = user_data["current_designation"] or (user_data["roles"][0] if user_data["roles"] else "Professional")
         comp_txt = f" at {user_data['current_company']}" if user_data["current_company"] else ""
-        skills_clause = f" with hands-on expertise in {top_sk}" if top_sk else ""
+        skills_clause = f" specializing in {top_sk}" if top_sk else ""
+        hl_clause = f" {resume_info['highlights']}" if resume_info["highlights"] else ""
         return (
-            f"{role_txt} with {user_data['total_exp']} years of experience{comp_txt}{skills_clause}. "
-            f"Looking forward to contributing to impactful projects."
+            f"{role_txt} with {user_data['total_exp']} years of experience{comp_txt}{skills_clause}.{hl_clause} "
+            f"Excited to bring strong execution and problem-solving skills to your team."
         )
 
-    if ("require" in q and ("sponsor" in q or "visa" in q)) or "disability" in q or "criminal" in q:
-        return "No"
-    if opts_lower and ("yes" in opts_lower and "no" in opts_lower):
+    # 9. Standard Compliance & Authorization Screening
+    if any(k in q for k in ["authorized to work", "legally authorized", "eligible to work", "background check"]):
         return "Yes"
+    if ("require" in q and ("sponsor" in q or "visa" in q)) or any(k in q for k in ["disability", "veteran", "criminal", "convicted"]):
+        return "No"
+    if any(k in q for k in ["how did you hear", "source"]):
+        if opts:
+            for pref in ["naukri", "job board", "career", "website"]:
+                for o in opts:
+                    if pref in o.lower():
+                        return o
+            return opts[0]
+        return "Naukri Job Portal"
 
+    # Unknown question -> return None so Human-in-the-Loop prompts user!
     return None
 
 
-# ================= DYNAMIC LOOP JOB RUNNER =================
-def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, metric_box, table_box, log_box):
+# ================= EXTERNAL ATS FIELD LABEL EXTRACTOR & AUTO-FILLER =================
+def get_field_label(driver, el):
+    try:
+        el_id = el.get_attribute("id") or ""
+        if el_id:
+            lbls = driver.find_elements(By.CSS_SELECTOR, f"label[for='{el_id}']")
+            if lbls and lbls[0].text.strip():
+                return lbls[0].text.strip()
+        aria = el.get_attribute("aria-label") or ""
+        if aria.strip():
+            return aria.strip()
+        parent_lbl = driver.execute_script(
+            """
+            let el = arguments[0];
+            let p = el.closest('label, .form-group, .field, .application-question, .question, div[class*="field"], div[class*="question"], tr, li');
+            if (!p) return '';
+            let clone = p.cloneNode(true);
+            clone.querySelectorAll('input, select, textarea, button').forEach(n => n.remove());
+            return (clone.innerText || '').trim();
+            """,
+            el,
+        )
+        if parent_lbl:
+            return parent_lbl.splitlines()[0].strip()
+        ph = el.get_attribute("placeholder") or ""
+        if ph.strip():
+            return ph.strip()
+        return (el.get_attribute("name") or "").replace("_", " ").replace("-", " ").strip()
+    except Exception:
+        return ""
+
+
+def process_external_ats_tab(driver, main_handle, user_data, resume_info, temp_resume_path, job_title, company, job_url, refresh_cb):
+    try:
+        new_handles = [h for h in driver.window_handles if h != main_handle]
+        if not new_handles:
+            return "Skipped (No external tab opened)"
+        ext_handle = new_handles[-1]
+        driver.switch_to.window(ext_handle)
+        human_sleep(4.5, 6.5)
+
+        page_txt = (driver.find_element(By.TAG_NAME, "body").text or "").lower()
+        if any(w in page_txt for w in ["create an account", "sign in to apply", "forgot password"]) and not driver.find_elements(By.CSS_SELECTOR, "input[type='file']"):
+            return "Skipped (External ATS requires account signup)"
+
+        # If landing on external job description page, click Apply button first
+        if not driver.find_elements(By.CSS_SELECTOR, "input[type='file'], form input[type='text']"):
+            for el in driver.find_elements(By.CSS_SELECTOR, "a, button"):
+                txt = (el.text or "").strip().lower()
+                if el.is_displayed() and txt in ("apply", "apply now", "apply for this job", "apply online"):
+                    driver.execute_script("arguments[0].click();", el)
+                    human_sleep(3.5, 5.0)
+                    break
+
+        for step in range(4):
+            # 1. Upload Resume PDF to any file input
+            if temp_resume_path and os.path.exists(temp_resume_path):
+                for f_inp in driver.find_elements(By.CSS_SELECTOR, "input[type='file']"):
+                    try:
+                        driver.execute_script("arguments[0].style.display='block'; arguments[0].style.visibility='visible';", f_inp)
+                        f_inp.send_keys(temp_resume_path)
+                        add_log("  Uploaded Resume PDF to external ATS.")
+                        human_sleep(2.0, 3.0)
+                        break
+                    except Exception:
+                        continue
+
+            # 2. Fill visible <select> dropdowns
+            for sel_el in driver.find_elements(By.TAG_NAME, "select"):
+                if not sel_el.is_displayed():
+                    continue
+                q_lbl = get_field_label(driver, sel_el)
+                is_req = bool(sel_el.get_attribute("required") or "*" in q_lbl)
+                sel_obj = Select(sel_el)
+                opts = [o.text.strip() for o in sel_obj.options if o.text.strip() and "select" not in o.text.lower()]
+                if not opts:
+                    continue
+                ans = smart_answer(q_lbl, user_data, resume_info, opts)
+                if ans is None and is_req:
+                    raise UnknownQuestionSignal(q_lbl or "Dropdown Field", opts, job_title, company, job_url)
+                if ans:
+                    matched_opt = next((o for o in opts if ans.lower() in o.lower() or o.lower() in ans.lower()), None)
+                    if matched_opt:
+                        sel_obj.select_by_visible_text(matched_opt)
+                        add_log(f"  [ATS] {q_lbl[:45]} -> {matched_opt}")
+
+            # 3. Fill visible text/email/tel/number/url/textarea fields
+            fields = driver.find_elements(
+                By.CSS_SELECTOR,
+                "input[type='text'], input[type='email'], input[type='tel'], input[type='number'], input[type='url'], input:not([type]), textarea",
+            )
+            for inp in fields:
+                if not inp.is_displayed() or not inp.is_enabled():
+                    continue
+                cur_val = (inp.get_attribute("value") or "").strip()
+                if cur_val:
+                    continue
+                q_lbl = get_field_label(driver, inp)
+                if not q_lbl or any(s in q_lbl.lower() for s in ["search", "keyword", "coupon", "promo"]):
+                    continue
+                is_req = bool(inp.get_attribute("required") or "*" in q_lbl)
+                ans = smart_answer(q_lbl, user_data, resume_info)
+                if ans is None and is_req:
+                    raise UnknownQuestionSignal(q_lbl, [], job_title, company, job_url)
+                if ans:
+                    type_human(driver, inp, ans)
+                    add_log(f"  [ATS] {q_lbl[:45]} -> {ans}")
+                    human_sleep(0.4, 0.9)
+
+            # 4. Check mandatory consent / privacy checkboxes
+            for cb in driver.find_elements(By.CSS_SELECTOR, "input[type='checkbox']"):
+                if cb.is_displayed() and not cb.is_selected():
+                    cb_lbl = get_field_label(driver, cb).lower()
+                    if any(k in cb_lbl for k in ["agree", "consent", "privacy", "terms", "certify", "acknowledge", "confirm"]):
+                        driver.execute_script("arguments[0].click();", cb)
+
+            # 5. Click Submit or Next button
+            submitted = False
+            moved_next = False
+            for btn in driver.find_elements(By.CSS_SELECTOR, "button[type='submit'], input[type='submit'], button"):
+                if not btn.is_displayed() or not btn.is_enabled():
+                    continue
+                b_txt = (btn.text or btn.get_attribute("value") or "").strip().lower()
+                if any(k in b_txt for k in ["submit application", "submit", "apply now", "send application"]):
+                    driver.execute_script("arguments[0].click();", btn)
+                    human_sleep(4.0, 5.5)
+                    submitted = True
+                    break
+                if b_txt in ("next", "continue", "save and continue"):
+                    driver.execute_script("arguments[0].click();", btn)
+                    human_sleep(3.0, 4.5)
+                    moved_next = True
+                    break
+
+            if submitted:
+                after_txt = (driver.find_element(By.TAG_NAME, "body").text or "").lower()
+                if any(w in after_txt for w in ["thank you", "application received", "successfully submitted", "we have received", "applied"]):
+                    return "Applied (External ATS)"
+                return "Submitted (External Site)"
+
+            if not moved_next:
+                break
+
+        return "Skipped (Incomplete External Form)"
+    except UnknownQuestionSignal:
+        raise
+    except Exception:
+        return "Skipped (External Site Error)"
+    finally:
+        try:
+            for h in list(driver.window_handles):
+                if h != main_handle:
+                    driver.switch_to.window(h)
+                    driver.close()
+            driver.switch_to.window(main_handle)
+        except Exception:
+            pass
+
+
+# ================= MAIN DYNAMIC APPLICATION LOOP =================
+def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progress_bar, metric_box, table_box, log_box):
     temp_resume_path = ""
     if resume_bytes and resume_name:
         safe_name = f"tmp_{int(time.time())}_{re.sub(r'[^a-zA-Z0-9._-]', '_', resume_name)}"
@@ -384,28 +691,28 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, metri
         with open(temp_resume_path, "wb") as f:
             f.write(resume_bytes)
 
-    resume_info = parse_uploaded_resume(temp_resume_path)
+    resume_info = parse_resume_bytes(resume_bytes)
     add_log(
-        f"Loaded user profile ({user_data['full_name']}) | Detected {len(resume_info['skills'])} skills from resume."
+        f"Loaded {user_data['full_name']} | Skills: {len(resume_info['skills'])} | Degree: {resume_info['degree']} | Apply Mode: {user_data['apply_mode']}"
     )
 
     search_pairs = [(r, loc) for r in user_data["roles"] for loc in user_data["locations"]]
-    add_log(
-        f"Created {len(search_pairs)} dynamic search loops across {len(user_data['roles'])} roles & {len(user_data['locations'])} cities."
-    )
+    blacklist_terms = [b.strip().lower() for b in user_data["blacklist"].split(",") if b.strip()]
+    if user_data["current_company"].strip():
+        blacklist_terms.append(user_data["current_company"].strip().lower())
 
-    driver = create_chrome_driver(user_data["headless"])
+    driver = create_chrome_driver()
     st.session_state.active_driver = driver
-    st.session_state.applied_count = 0
-    st.session_state.applied_records = []
-    session_seen_ids = set()
+    session_seen_ids = st.session_state.seen_job_ids
 
     def refresh_dashboard(banner_msg=""):
         if banner_msg:
             st.session_state.status_banner = banner_msg
             status_box.info(banner_msg)
+        pct = min(1.0, st.session_state.applied_count / max(1, user_data["max_jobs"]))
+        progress_bar.progress(pct)
         metric_box.metric(
-            "Jobs Applied (Current Session)",
+            "Applications Submitted",
             f"{st.session_state.applied_count} / {user_data['max_jobs']}",
         )
         if st.session_state.applied_records:
@@ -419,7 +726,7 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, metri
     def check_quota_expired():
         body = (driver.find_element(By.TAG_NAME, "body").text or "").lower()
         if any(p in body for p in ["your daily quota has been expired", "daily quota has been expired", "quota has been expired"]):
-            raise QuotaExpiredSignal("Daily application quota expired on portal. Stopping automatically.")
+            raise QuotaExpiredSignal("Naukri daily application quota expired. Stopping automatically.")
 
     def is_job_applied():
         check_quota_expired()
@@ -446,10 +753,11 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, metri
 
     wfh_map = {"Work from Office": "0", "Remote": "2", "Hybrid": "3"}
     wfh_params = "&".join(f"wfhType={wfh_map[m]}" for m in user_data["work_modes"] if m in wfh_map)
+    pending_q_obj = None
 
     try:
-        add_log("Opening login page...")
-        refresh_dashboard("🔐 Logging in to job portal...")
+        add_log("Logging in to Naukri...")
+        refresh_dashboard("🔐 Logging in to Naukri...")
         driver.get("https://www.naukri.com/nlogin/login")
         human_sleep(4.0, 6.0)
 
@@ -464,8 +772,8 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, metri
                 box.send_keys(Keys.RETURN)
                 break
 
-        add_log("Waiting 18 seconds for login / OTP verification...")
-        refresh_dashboard("⏳ Waiting for login / OTP check...")
+        add_log("Waiting 18 seconds for login session verification...")
+        refresh_dashboard("⏳ Verifying login session...")
         human_sleep(16.0, 20.0)
 
         for loop_idx, (role, city) in enumerate(search_pairs, start=1):
@@ -492,7 +800,7 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, metri
                     EC.presence_of_element_located((By.CSS_SELECTOR, "div.srp-jobtuple-wrapper, article.jobTuple, div.cust-job-tuple"))
                 )
             except TimeoutException:
-                add_log(f"No listings found for '{role}' in '{city}'. Moving to next loop...")
+                add_log(f"No listings found for '{role}' in '{city}'.")
                 refresh_dashboard()
                 continue
 
@@ -514,19 +822,27 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, metri
                         m = re.search(r"-(\d{10,14})(?:\?|$)", href)
                         jid = m.group(1) if m else href
                     if jid not in session_seen_ids:
-                        session_seen_ids.add(jid)
                         extracted_jobs.append((jid, title, company, exp_str, href))
                 except Exception:
                     continue
 
-            add_log(f"Found {len(extracted_jobs)} unique jobs for '{role}' in '{city}'.")
+            add_log(f"Found {len(extracted_jobs)} new jobs for '{role}' in '{city}'.")
             refresh_dashboard()
 
             for jid, title, company, exp_str, url in extracted_jobs:
                 if st.session_state.applied_count >= user_data["max_jobs"]:
                     break
 
+                # Blacklist Check
+                if any(b in company.lower() for b in blacklist_terms):
+                    session_seen_ids.add(jid)
+                    add_log(f"Skipped (Blacklisted / Current Company): {company}")
+                    refresh_dashboard()
+                    continue
+
+                # Experience Range Filter
                 if not is_exp_within_user_range(exp_str):
+                    session_seen_ids.add(jid)
                     add_log(f"Skipped (Exp {exp_str} outside {user_data['min_exp_filter']}-{user_data['max_exp_filter']} yrs): {title}")
                     refresh_dashboard()
                     continue
@@ -535,23 +851,78 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, metri
                     driver.get(url)
                     simulate_human_reading(driver)
 
-                    if is_job_applied():
-                        continue
-
-                    apply_btn = None
-                    for btn in driver.find_elements(By.CSS_SELECTOR, "button#apply-button, button.apply-button, button[class*='apply-button']"):
-                        if btn.is_displayed() and btn.is_enabled() and (btn.text or "").strip().lower() == "apply":
-                            apply_btn = btn
-                            break
-
-                    if not apply_btn:
-                        add_log(f"Skipped (External site / No direct apply): {title}")
+                    # Compute Resume-to-JD Match Score
+                    jd_body = driver.find_element(By.TAG_NAME, "body").text or ""
+                    match_score = compute_job_match_score(jd_body, resume_info, user_data["roles"])
+                    if match_score < user_data["min_match"]:
+                        session_seen_ids.add(jid)
+                        add_log(f"Skipped (Match {match_score}% < {user_data['min_match']}%): {title} @ {company}")
                         refresh_dashboard()
                         continue
 
-                    add_log(f"Applying: {title} @ {company} ({exp_str})")
+                    if is_job_applied():
+                        session_seen_ids.add(jid)
+                        continue
+
+                    direct_btn = None
+                    ext_btn = None
+                    for btn in driver.find_elements(By.CSS_SELECTOR, "button#apply-button, button#company-site-button, button[class*='apply-button'], button[class*='company-site']"):
+                        if not btn.is_displayed() or not btn.is_enabled():
+                            continue
+                        b_txt = (btn.text or "").strip().lower()
+                        if b_txt == "apply":
+                            direct_btn = btn
+                            break
+                        if "company site" in b_txt or "apply on" in b_txt:
+                            ext_btn = btn
+
+                    apply_mode = user_data["apply_mode"]
+
+                    # CASE A: EXTERNAL COMPANY SITE APPLY
+                    if direct_btn is None and ext_btn is not None:
+                        if apply_mode == "Naukri Direct Only":
+                            session_seen_ids.add(jid)
+                            add_log(f"Skipped (External site disabled in filter): {title}")
+                            refresh_dashboard()
+                            continue
+
+                        main_tab = driver.current_window_handle
+                        add_log(f"Opening External Company Site ({match_score}% Match): {title} @ {company}")
+                        refresh_dashboard(f"🌐 External Site Apply: {title} @ {company}...")
+                        driver.execute_script("arguments[0].click();", ext_btn)
+                        human_sleep(3.0, 4.5)
+
+                        ext_status = process_external_ats_tab(
+                            driver, main_tab, user_data, resume_info, temp_resume_path, title, company, url, refresh_dashboard
+                        )
+                        session_seen_ids.add(jid)
+                        if "Applied" in ext_status or "Submitted" in ext_status:
+                            st.session_state.applied_count += 1
+                            st.session_state.applied_records.append(
+                                {
+                                    "Channel": "External ATS",
+                                    "Job Title": title,
+                                    "Company": company,
+                                    "City": city,
+                                    "Match": f"{match_score}%",
+                                    "Applied At": time.strftime("%H:%M:%S"),
+                                }
+                            )
+                            add_log(f"✅ {ext_status} ({st.session_state.applied_count}/{user_data['max_jobs']}): {title} @ {company}")
+                        else:
+                            add_log(f"ℹ️ {ext_status}: {title} @ {company}")
+                        refresh_dashboard()
+                        human_sleep(10.0, 18.0)
+                        continue
+
+                    # CASE B: NAUKRI DIRECT APPLY + CHATBOT
+                    if direct_btn is None or apply_mode == "External Sites Only":
+                        session_seen_ids.add(jid)
+                        continue
+
+                    add_log(f"Applying Direct ({match_score}% Match): {title} @ {company}")
                     refresh_dashboard(f"📝 Applying to {title} @ {company}...")
-                    driver.execute_script("arguments[0].click();", apply_btn)
+                    driver.execute_script("arguments[0].click();", direct_btn)
                     human_sleep(2.5, 4.0)
                     check_quota_expired()
 
@@ -590,10 +961,10 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, metri
                         if radios:
                             opt_list = [r.text.strip() for r in radios]
                             ans = smart_answer(q_txt, user_data, resume_info, opt_list)
-                            add_log(f"  Q: {q_txt} -> Ans: {ans}")
+                            add_log(f"  Q: {q_txt} -> {ans}")
                             refresh_dashboard()
                             if ans is None:
-                                break
+                                raise UnknownQuestionSignal(q_txt, opt_list, title, company, url)
                             chosen = next((r for r in radios if ans.lower() in r.text.strip().lower()), radios[0])
                             driver.execute_script("arguments[0].click();", chosen)
                             human_sleep(0.8, 1.4)
@@ -609,10 +980,10 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, metri
                         ]
                         if boxes:
                             ans = smart_answer(q_txt, user_data, resume_info)
-                            add_log(f"  Q: {q_txt} -> Ans: {ans}")
+                            add_log(f"  Q: {q_txt} -> {ans}")
                             refresh_dashboard()
                             if ans is None:
-                                break
+                                raise UnknownQuestionSignal(q_txt, [], title, company, url)
                             type_human(driver, boxes[-1], ans)
                             human_sleep(0.8, 1.4)
                             sent = False
@@ -624,32 +995,48 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, metri
                             if not sent:
                                 boxes[-1].send_keys(Keys.RETURN)
 
+                    session_seen_ids.add(jid)
                     if is_job_applied():
                         st.session_state.applied_count += 1
                         st.session_state.applied_records.append(
                             {
-                                "Role Search": role,
+                                "Channel": "Naukri Direct",
                                 "Job Title": title,
                                 "Company": company,
                                 "City": city,
-                                "Experience": exp_str,
+                                "Match": f"{match_score}%",
                                 "Applied At": time.strftime("%H:%M:%S"),
                             }
                         )
-                        add_log(f"✅ Applied ({st.session_state.applied_count}/{user_data['max_jobs']}): {title} @ {company}")
+                        add_log(f"✅ Applied Direct ({st.session_state.applied_count}/{user_data['max_jobs']}): {title} @ {company}")
                         refresh_dashboard()
 
-                    add_log("Human cooldown pause before next job...")
-                    refresh_dashboard("☕ Human cooldown pause before next job...")
-                    human_sleep(14.0, 25.0)
+                    refresh_dashboard("☕ Cooldown pause before next job...")
+                    human_sleep(14.0, 24.0)
 
+                except UnknownQuestionSignal as uq:
+                    pending_q_obj = {
+                        "jid": jid,
+                        "question": uq.question,
+                        "options": uq.options,
+                        "job_title": uq.job_title,
+                        "company": uq.company,
+                        "url": uq.url,
+                    }
+                    add_log(f"⏸️ Paused for user answer on question: '{uq.question}'")
+                    break
                 except QuotaExpiredSignal:
                     raise
                 except Exception:
+                    session_seen_ids.add(jid)
                     continue
 
-        add_log(f"All loops finished! Total jobs applied: {st.session_state.applied_count}")
-        refresh_dashboard(f"✅ Completed! Applied to {st.session_state.applied_count} jobs.")
+            if pending_q_obj:
+                break
+
+        if not pending_q_obj:
+            add_log(f"Completed! Total jobs applied: {st.session_state.applied_count}")
+            refresh_dashboard(f"✅ Completed! Applied to {st.session_state.applied_count} jobs.")
 
     except QuotaExpiredSignal as qe:
         add_log(f"🛑 {qe}")
@@ -662,26 +1049,80 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, metri
             except Exception:
                 pass
 
+    if pending_q_obj:
+        st.session_state.pending_question = pending_q_obj
+        st.session_state.saved_user_payload = user_data
+        st.rerun()
 
-# ================= PUBLIC WEB UI =================
-st.title("🚀 AutoApply AI — Automated Job Application Portal")
+
+# ================= HERO HEADER =================
 st.markdown(
-    "Fill your details once and download your **Profile File (`.json`)**. "
-    "Next day, upload that single file to auto-fill everything in 1 click—zero data is stored on our server."
+    """
+    <div class="hero-card">
+        <div class="hero-title">🚀 AutoApply AI — Smart Naukri &amp; External ATS Job Copilot</div>
+        <div class="hero-sub">
+            Applies to Naukri Direct &amp; External Company Sites using your Resume PDF &amp; Profile. Pauses and asks you if any unknown question appears.
+        </div>
+        <div class="step-row">
+            <span class="step-pill">🌐 Naukri Direct + External ATS</span>
+            <span class="step-pill">📄 Resume-Backed Smart Answers</span>
+            <span class="step-pill">❓ Unknown Question User Prompt</span>
+            <span class="step-pill">⚡ 1-Click Daily .json Auto-Fill</span>
+        </div>
+    </div>
+    """,
+    unsafe_allow_html=True,
 )
 
-# Quick Profile Loader for Returning Daily Users
+# ================= HUMAN-IN-THE-LOOP UNKNOWN QUESTION PROMPT =================
+if st.session_state.pending_question:
+    pq = st.session_state.pending_question
+    with st.container(border=True):
+        st.warning(f"⏸️ **Action Needed — New Screening Question Detected** ({pq['job_title']} @ {pq['company']})")
+        st.markdown(f"**Question:** `{pq['question']}`")
+        if pq["options"]:
+            user_typed_ans = st.selectbox("Select your answer:", pq["options"], key="pq_select_input")
+        else:
+            user_typed_ans = st.text_input("Enter your answer:", key="pq_text_input", placeholder="Type your answer here...")
+
+        pq_c1, pq_c2 = st.columns(2)
+        with pq_c1:
+            if st.button("✅ Save Answer & Continue Applying", type="primary", use_container_width=True):
+                if user_typed_ans and user_typed_ans.strip():
+                    q_clean = re.sub(r"\s+", " ", pq["question"]).strip().lower()
+                    existing_rules = st.session_state.inp_custom_qa.strip()
+                    new_rule = f"{q_clean} = {user_typed_ans.strip()}"
+                    st.session_state.inp_custom_qa = f"{existing_rules}\n{new_rule}".strip()
+                    if st.session_state.saved_user_payload:
+                        st.session_state.saved_user_payload["custom_rules"][q_clean] = user_typed_ans.strip()
+                    st.session_state.pending_question = None
+                    st.session_state.auto_resume_now = True
+                    st.rerun()
+                else:
+                    st.error("Please enter an answer before continuing.")
+        with pq_c2:
+            if st.button("⏭️ Skip This Job & Continue", use_container_width=True):
+                if pq.get("jid"):
+                    st.session_state.seen_job_ids.add(pq["jid"])
+                st.session_state.pending_question = None
+                st.session_state.auto_resume_now = True
+                st.rerun()
+
+# ================= RETURNING USER QUICK BAR =================
 with st.container(border=True):
-    q_col1, q_col2 = st.columns([2, 1])
-    with q_col1:
+    bar_c1, bar_c2 = st.columns([3, 1])
+    with bar_c1:
         saved_profile_file = st.file_uploader(
-            "⚡ Returning User? Upload Your Saved Profile (.json) to Auto-Fill Form & Resume",
+            "⚡ Returning Daily User? Upload Saved Profile (.json) to Auto-Fill Form, Custom Answers & Resume",
             type=["json"],
         )
-    with q_col2:
+    with bar_c2:
+        st.write("")
         st.write("")
         if st.button("⏹️ Stop Running Bot", use_container_width=True):
             cleanup_driver()
+            st.session_state.pending_question = None
+            st.session_state.auto_resume_now = False
             add_log("⏹️ Bot stopped manually by user.")
             st.session_state.status_banner = "⏹️ Bot stopped manually."
 
@@ -696,13 +1137,14 @@ if saved_profile_file is not None:
             if loaded.get("password"):
                 st.session_state.inp_password = str(loaded.get("password", ""))
             st.session_state.inp_phone = str(loaded.get("phone", ""))
+            st.session_state.inp_linkedin = str(loaded.get("linkedin", ""))
+            st.session_state.inp_github = str(loaded.get("github", ""))
             st.session_state.inp_current_company = str(loaded.get("current_company", ""))
-            st.session_state.inp_previous_company = str(loaded.get("previous_company", ""))
             st.session_state.inp_current_designation = str(loaded.get("current_designation", ""))
             st.session_state.inp_total_exp = max(0, min(35, int(loaded.get("total_exp", 0))))
-            st.session_state.inp_relevant_exp = max(0, min(35, int(loaded.get("relevant_exp", 0))))
             st.session_state.inp_current_ctc = str(loaded.get("current_ctc", ""))
             st.session_state.inp_expected_ctc = str(loaded.get("expected_ctc", ""))
+            st.session_state.inp_notice_days = max(0, min(120, int(loaded.get("notice_days", 0))))
             st.session_state.inp_roles = str(loaded.get("roles", ""))
             st.session_state.inp_locations = str(loaded.get("locations", ""))
             st.session_state.inp_min_exp = max(0, min(30, int(loaded.get("min_exp_filter", 0))))
@@ -711,11 +1153,11 @@ if saved_profile_file is not None:
             st.session_state.inp_work_modes = valid_modes or ["Hybrid", "Remote"]
             if loaded.get("freshness") in ["Past 24 Hours", "Past 3 Days", "Past 7 Days"]:
                 st.session_state.inp_freshness = loaded["freshness"]
-            st.session_state.inp_notice_days = max(0, min(120, int(loaded.get("notice_days", 0))))
-            st.session_state.inp_lwd = str(loaded.get("lwd", ""))
+            if loaded.get("apply_mode") in ["All Jobs (Naukri Direct + External Sites)", "Naukri Direct Only", "External Sites Only"]:
+                st.session_state.inp_apply_mode = loaded["apply_mode"]
+            st.session_state.inp_min_match = max(0, min(90, int(loaded.get("min_match", 0))))
+            st.session_state.inp_blacklist = str(loaded.get("blacklist", ""))
             st.session_state.inp_max_jobs = max(1, min(25, int(loaded.get("max_jobs", 10))))
-            st.session_state.inp_degree = str(loaded.get("degree", ""))
-            st.session_state.inp_grad_year = str(loaded.get("grad_year", ""))
             st.session_state.inp_custom_qa = str(loaded.get("custom_qa", ""))
 
             if loaded.get("resume_b64") and loaded.get("resume_name"):
@@ -723,7 +1165,7 @@ if saved_profile_file is not None:
                 st.session_state.saved_resume_name = str(loaded["resume_name"])
 
             st.session_state.loaded_profile_hash = file_hash
-            st.success(f"Profile & resume loaded for {st.session_state.inp_full_name or 'user'}! Just review and click Start.")
+            st.success(f"Loaded profile & resume for **{st.session_state.inp_full_name or 'user'}**! Click **Start Dynamic Auto-Apply** below.")
         except Exception:
             st.error("Invalid profile JSON file.")
 
@@ -731,139 +1173,165 @@ status_placeholder = st.empty()
 if st.session_state.status_banner:
     status_placeholder.info(st.session_state.status_banner)
 
-with st.form("public_user_form"):
-    c1, c2, c3 = st.columns(3)
+# ================= CLEAN 3-CARD APPLICATION FORM =================
+with st.form("naukri_apply_form"):
+    col1, col2, col3 = st.columns(3, gap="medium")
 
-    with c1:
-        st.subheader("1. Candidate & Portal Login")
-        full_name = st.text_input("Full Name *", key="inp_full_name", placeholder="e.g. Rahul Sharma")
-        email = st.text_input("Naukri Login Email *", key="inp_email", placeholder="e.g. rahul.sharma@gmail.com")
-        password = st.text_input("Naukri Password *", type="password", key="inp_password", placeholder="Enter your portal password")
-        phone = st.text_input("Mobile Number *", key="inp_phone", placeholder="e.g. 9876543210")
-        uploaded_resume = st.file_uploader("Upload Resume (PDF) *", type=["pdf"])
-        if st.session_state.saved_resume_name and uploaded_resume is None:
-            st.caption(f"📎 Restored from profile: **{st.session_state.saved_resume_name}**")
+    with col1:
+        with st.container(border=True):
+            st.markdown('<div class="card-header">1. Login, Links &amp; Resume</div>', unsafe_allow_html=True)
+            st.markdown('<div class="card-hint">Used for portal login &amp; resume-backed answers</div>', unsafe_allow_html=True)
+            full_name = st.text_input("Full Name *", key="inp_full_name", placeholder="e.g. Rahul Sharma")
+            email = st.text_input("Naukri Login Email *", key="inp_email", placeholder="e.g. rahul@gmail.com")
+            password = st.text_input("Naukri Password *", type="password", key="inp_password", placeholder="••••••••")
+            phone = st.text_input("Mobile Number *", key="inp_phone", placeholder="e.g. 9876543210")
+            linkedin_url = st.text_input("LinkedIn URL (Auto-read from PDF if blank)", key="inp_linkedin", placeholder="https://linkedin.com/in/...")
+            github_url = st.text_input("GitHub / Portfolio URL (Optional)", key="inp_github", placeholder="https://github.com/...")
+            uploaded_resume = st.file_uploader("Resume PDF *", type=["pdf"])
+            if st.session_state.saved_resume_name and uploaded_resume is None:
+                st.caption(f"📎 Restored: **{st.session_state.saved_resume_name}**")
 
-    with c2:
-        st.subheader("2. Career & Compensation")
-        current_company = st.text_input("Current / Last Company", key="inp_current_company", placeholder="e.g. Infosys / Wipro")
-        previous_company = st.text_input("Previous Company", key="inp_previous_company", placeholder="Optional")
-        current_designation = st.text_input("Current / Target Role Title", key="inp_current_designation", placeholder="e.g. Software Developer")
-        total_exp = st.number_input("Total Experience (Years)", min_value=0, max_value=35, key="inp_total_exp")
-        relevant_exp = st.number_input("Relevant Experience (Years)", min_value=0, max_value=35, key="inp_relevant_exp")
-        current_ctc = st.text_input("Current CTC (LPA)", key="inp_current_ctc", placeholder="e.g. 8")
-        expected_ctc = st.text_input("Expected CTC (LPA) *", key="inp_expected_ctc", placeholder="e.g. 12")
+    with col2:
+        with st.container(border=True):
+            st.markdown('<div class="card-header">2. Experience &amp; CTC</div>', unsafe_allow_html=True)
+            st.markdown('<div class="card-hint">Answers Naukri chatbot &amp; external ATS forms</div>', unsafe_allow_html=True)
+            total_exp = st.number_input("Total Experience (Years) *", min_value=0, max_value=35, key="inp_total_exp")
+            expected_ctc = st.text_input("Expected CTC (LPA) *", key="inp_expected_ctc", placeholder="e.g. 14")
+            notice_days = st.number_input("Notice Period (Days) * (0 = Immediate)", min_value=0, max_value=120, key="inp_notice_days")
+            current_ctc = st.text_input("Current CTC (LPA)", key="inp_current_ctc", placeholder="e.g. 10 (blank if fresher)")
+            current_company = st.text_input("Current / Last Company (Auto-excluded)", key="inp_current_company", placeholder="e.g. Infosys")
+            current_designation = st.text_input("Current Role Title", key="inp_current_designation", placeholder="e.g. Data Engineer")
 
-    with c3:
-        st.subheader("3. Dynamic Search Loops")
-        roles_input = st.text_input(
-            "Target Job Roles (comma-separated) *",
-            key="inp_roles",
-            placeholder="e.g. Java Developer, Backend Engineer",
-        )
-        locations_input = st.text_input(
-            "Preferred Cities (comma-separated) *",
-            key="inp_locations",
-            placeholder="e.g. Bengaluru, Hyderabad, Pune",
-        )
-        exp_col1, exp_col2 = st.columns(2)
-        with exp_col1:
-            min_exp_filter = st.number_input("Min Job Exp (Yrs)", min_value=0, max_value=30, key="inp_min_exp")
-        with exp_col2:
-            max_exp_filter = st.number_input("Max Job Exp (Yrs)", min_value=0, max_value=30, key="inp_max_exp")
+    with col3:
+        with st.container(border=True):
+            st.markdown('<div class="card-header">3. Smart Search &amp; Copilot Filters</div>', unsafe_allow_html=True)
+            st.markdown('<div class="card-hint">Controls search loops, ATS sites &amp; match quality</div>', unsafe_allow_html=True)
+            roles_input = st.text_input("Target Job Roles *", key="inp_roles", placeholder="e.g. Data Engineer, AWS Data Engineer")
+            locations_input = st.text_input("Preferred Cities *", key="inp_locations", placeholder="e.g. Bengaluru, Hyderabad")
+            exp_c1, exp_c2 = st.columns(2)
+            with exp_c1:
+                min_exp_filter = st.number_input("Min Job Exp", min_value=0, max_value=30, key="inp_min_exp")
+            with exp_c2:
+                max_exp_filter = st.number_input("Max Job Exp", min_value=0, max_value=30, key="inp_max_exp")
+            apply_mode = st.selectbox(
+                "Apply Channel",
+                ["All Jobs (Naukri Direct + External Sites)", "Naukri Direct Only", "External Sites Only"],
+                key="inp_apply_mode",
+            )
+            work_modes = st.multiselect("Work Mode", ["Hybrid", "Remote", "Work from Office"], key="inp_work_modes")
+            job_freshness = st.selectbox("Posted Within", ["Past 24 Hours", "Past 3 Days", "Past 7 Days"], key="inp_freshness")
+            min_match = st.slider("Min Resume Match Score (%)", min_value=0, max_value=90, step=10, key="inp_min_match")
+            max_jobs = st.slider("Max Applications Per Run", min_value=1, max_value=25, key="inp_max_jobs")
 
-        work_modes = st.multiselect(
-            "Work Mode Filter",
-            ["Hybrid", "Remote", "Work from Office"],
-            key="inp_work_modes",
-        )
-        job_freshness = st.selectbox(
-            "Job Posted Within",
-            options=["Past 24 Hours", "Past 3 Days", "Past 7 Days"],
-            key="inp_freshness",
-        )
-        notice_days = st.number_input("Notice Period (Days)", min_value=0, max_value=120, key="inp_notice_days")
-        lwd = st.text_input("Last Working Day (Optional)", key="inp_lwd", placeholder="DD/MM/YYYY")
-        max_jobs = st.slider("Max Applications Per Run", min_value=1, max_value=25, key="inp_max_jobs")
-
-    with st.expander("4. Optional Education, Custom Q&A & Save Profile Settings"):
-        ec1, ec2 = st.columns(2)
-        with ec1:
-            degree = st.text_input("Highest Qualification", key="inp_degree", placeholder="e.g. B.Tech / MBA / MCA")
-            grad_year = st.text_input("Graduation Year", key="inp_grad_year", placeholder="e.g. 2022")
-            headless = st.checkbox("Headless Mode (Keep checked on live server; uncheck on local PC)", key="inp_headless")
-            save_pwd_in_file = st.checkbox("Include password inside downloaded profile file (only for personal device)", value=False)
-        with ec2:
+    with st.expander("🧠 Custom Q&A Rules & Blacklisted Companies (Auto-updated when you answer new questions)"):
+        ex_c1, ex_c2 = st.columns(2)
+        with ex_c1:
             custom_qa_text = st.text_area(
-                "Custom Question Answers (one per line: keyword = answer)",
+                "Saved Question Answers (keyword = answer)",
                 key="inp_custom_qa",
-                placeholder="cgpa = 8.4\nshift = Yes\nrelocate = Yes",
-                height=110,
+                placeholder="relocate = Yes\nshift = Yes\nbond = No",
+                height=95,
+            )
+        with ex_c2:
+            blacklist_input = st.text_input(
+                "Exclude Companies (comma-separated)",
+                key="inp_blacklist",
+                placeholder="e.g. TCS, Accenture",
             )
 
-    submit_btn = st.form_submit_button("▶️ Start Dynamic Auto-Apply", use_container_width=True)
+    submit_btn = st.form_submit_button("🚀 Start Dynamic Auto-Apply", use_container_width=True)
 
-# Export / Download Profile File for Future 1-Click Auto-Fill
+# ================= PARSED RESUME PREVIEW & PROFILE DOWNLOAD =================
 active_resume_bytes = uploaded_resume.getvalue() if uploaded_resume is not None else st.session_state.saved_resume_bytes
 active_resume_name = uploaded_resume.name if uploaded_resume is not None else st.session_state.saved_resume_name
+
+if active_resume_bytes:
+    preview_info = parse_resume_bytes(active_resume_bytes)
+    with st.expander(f"📄 Parsed Resume Preview ({len(preview_info['skills'])} Skills Auto-Detected)", expanded=False):
+        st.write(f"**Detected Degree:** {preview_info['degree']} | **Grad Year:** {preview_info['grad_year'] or 'N/A'}")
+        if preview_info["skills"]:
+            st.write("**Skills Extracted:** " + ", ".join(s.upper() if len(s) <= 3 else s.title() for s in preview_info["skills"]))
 
 export_data = {
     "full_name": full_name.strip(),
     "email": email.strip(),
-    "password": password if save_pwd_in_file else "",
+    "password": password,
     "phone": phone.strip(),
+    "linkedin": linkedin_url.strip(),
+    "github": github_url.strip(),
     "current_company": current_company.strip(),
-    "previous_company": previous_company.strip(),
     "current_designation": current_designation.strip(),
     "total_exp": int(total_exp),
-    "relevant_exp": int(relevant_exp),
     "current_ctc": current_ctc.strip(),
     "expected_ctc": expected_ctc.strip(),
+    "notice_days": int(notice_days),
     "roles": roles_input.strip(),
     "locations": locations_input.strip(),
     "min_exp_filter": int(min_exp_filter),
     "max_exp_filter": int(max_exp_filter),
     "work_modes": work_modes,
     "freshness": job_freshness,
-    "notice_days": int(notice_days),
-    "lwd": lwd.strip(),
+    "apply_mode": apply_mode,
+    "min_match": int(min_match),
+    "blacklist": blacklist_input.strip(),
     "max_jobs": int(max_jobs),
-    "degree": degree.strip(),
-    "grad_year": grad_year.strip(),
     "custom_qa": custom_qa_text,
     "resume_name": active_resume_name or "",
     "resume_b64": base64.b64encode(active_resume_bytes).decode("utf-8") if active_resume_bytes else "",
 }
 
 st.download_button(
-    "⬇️ Save My Profile & Resume (.json) for 1-Click Daily Auto-Fill",
+    "⬇️ Save My Profile, Learned Answers & Resume (.json) for 1-Click Daily Auto-Fill",
     data=json.dumps(export_data, indent=2).encode("utf-8"),
     file_name="my_autoapply_profile.json",
     mime="application/json",
     use_container_width=True,
 )
 
-metric_placeholder = st.empty()
-metric_placeholder.metric("Jobs Applied (Current Session)", f"{st.session_state.applied_count} / {max_jobs}")
+# ================= LIVE PROGRESS & RESULTS TABS =================
+prog_col, met_col = st.columns([3, 1])
+with prog_col:
+    progress_placeholder = st.progress(min(1.0, st.session_state.applied_count / max(1, max_jobs)))
+with met_col:
+    metric_placeholder = st.empty()
+    metric_placeholder.metric("Applications Submitted", f"{st.session_state.applied_count} / {max_jobs}")
 
-st.subheader("Applied Jobs Report")
-table_placeholder = st.empty()
-if st.session_state.applied_records:
-    df_out = pd.DataFrame(st.session_state.applied_records)
-    table_placeholder.dataframe(df_out, use_container_width=True, hide_index=True)
-    st.download_button(
-        "⬇️ Download Applied Jobs Report (CSV)",
-        data=df_out.to_csv(index=False).encode("utf-8"),
-        file_name="applied_jobs_report.csv",
-        mime="text/csv",
+tab_report, tab_logs = st.tabs(["📊 Applied Jobs Report", "🖥️ Live Execution Logs"])
+
+with tab_report:
+    table_placeholder = st.empty()
+    if st.session_state.applied_records:
+        df_out = pd.DataFrame(st.session_state.applied_records)
+        table_placeholder.dataframe(df_out, use_container_width=True, hide_index=True)
+        st.download_button(
+            "⬇️ Download Report (CSV)",
+            data=df_out.to_csv(index=False).encode("utf-8"),
+            file_name="applied_jobs_report.csv",
+            mime="text/csv",
+        )
+    else:
+        table_placeholder.info("Submitted jobs (Naukri Direct & External ATS) will appear here in real time.")
+
+with tab_logs:
+    log_placeholder = st.empty()
+    log_placeholder.code(
+        "\n".join(st.session_state.logs[-25:]) if st.session_state.logs else "Ready. Fill details and click Start Dynamic Auto-Apply.",
+        language="text",
     )
 
-st.subheader("Live Execution Logs")
-log_placeholder = st.empty()
-log_placeholder.code(
-    "\n".join(st.session_state.logs[-25:]) if st.session_state.logs else "Waiting for user inputs...",
-    language="text",
-)
+# ================= EXECUTION TRIGGER (FRESH START OR RESUME AFTER USER ANSWER) =================
+if st.session_state.auto_resume_now and st.session_state.saved_user_payload:
+    st.session_state.auto_resume_now = False
+    run_dynamic_job_loop(
+        st.session_state.saved_user_payload,
+        active_resume_bytes,
+        active_resume_name,
+        status_placeholder,
+        progress_placeholder,
+        metric_placeholder,
+        table_placeholder,
+        log_placeholder,
+    )
 
 if submit_btn:
     roles_list = [r.strip() for r in roles_input.split(",") if r.strip()]
@@ -879,6 +1347,8 @@ if submit_btn:
         missing.append("Naukri Password")
     if not phone.strip():
         missing.append("Mobile Number")
+    if not expected_ctc.strip():
+        missing.append("Expected CTC")
     if not roles_list:
         missing.append("Target Job Roles")
     if not locations_list:
@@ -887,37 +1357,40 @@ if submit_btn:
         missing.append("Resume PDF")
 
     if missing:
-        st.error(f"Please fill these required fields before starting: {', '.join(missing)}")
+        st.error(f"Please fill these required fields before starting: **{', '.join(missing)}**")
     else:
         cleanup_driver()
         st.session_state.running = True
         st.session_state.logs = []
+        st.session_state.applied_count = 0
+        st.session_state.applied_records = []
+        st.session_state.seen_job_ids = set()
+        st.session_state.pending_question = None
 
         user_payload = {
             "full_name": full_name.strip(),
             "email": email.strip(),
             "password": password,
             "phone": phone.strip(),
+            "linkedin": linkedin_url.strip(),
+            "github": github_url.strip(),
             "current_company": current_company.strip(),
-            "previous_company": previous_company.strip(),
             "current_designation": current_designation.strip(),
             "total_exp": int(total_exp),
-            "relevant_exp": int(relevant_exp),
             "current_ctc": current_ctc.strip(),
             "expected_ctc": expected_ctc.strip(),
+            "notice_days": int(notice_days),
             "roles": roles_list,
             "locations": locations_list,
             "min_exp_filter": int(min_exp_filter),
             "max_exp_filter": int(max_exp_filter),
             "work_modes": work_modes,
             "job_age_days": freshness_map.get(job_freshness, "1"),
-            "notice_days": int(notice_days),
-            "lwd": lwd.strip(),
-            "degree": degree.strip(),
-            "grad_year": grad_year.strip(),
+            "apply_mode": apply_mode,
+            "min_match": int(min_match),
+            "blacklist": blacklist_input.strip(),
             "custom_rules": parse_custom_qa_rules(custom_qa_text),
             "max_jobs": int(max_jobs),
-            "headless": headless,
         }
 
         run_dynamic_job_loop(
@@ -925,6 +1398,7 @@ if submit_btn:
             active_resume_bytes,
             active_resume_name,
             status_placeholder,
+            progress_placeholder,
             metric_placeholder,
             table_placeholder,
             log_placeholder,
