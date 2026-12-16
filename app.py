@@ -112,7 +112,7 @@ FORM_DEFAULTS = {
     "inp_roles": "",
     "inp_locations": "Bengaluru, Hyderabad",
     "inp_min_exp": 0,
-    "inp_max_exp": 5,
+    "inp_max_exp": 6,
     "inp_work_modes": ["Hybrid", "Remote"],
     "inp_freshness": "Past 7 Days",
     "inp_apply_mode": "All Jobs (Naukri Direct + External Sites)",
@@ -880,23 +880,25 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
         return False
 
     def is_exp_within_user_range(exp_txt):
+        u_min = user_data["min_exp_filter"]
+        u_max = user_data["max_exp_filter"]
         m_range = re.search(r"(\d+)\s*(?:-|to|–)\s*(\d+)\s*(?:yrs|years|yr)", (exp_txt or "").lower())
         if m_range:
             low, high = int(m_range.group(1)), int(m_range.group(2))
-            return low >= user_data["min_exp_filter"] and high <= user_data["max_exp_filter"]
+            # Eligible if the job's experience range overlaps with user's target experience range
+            return low <= u_max and high >= u_min
         m_single = re.search(r"(\d+)\s*\+?\s*(?:yrs|years|yr)", (exp_txt or "").lower())
         if m_single:
             val = int(m_single.group(1))
-            if "+" in exp_txt and val >= user_data["max_exp_filter"]:
-                return False
-            return user_data["min_exp_filter"] <= val <= user_data["max_exp_filter"]
+            if "+" in exp_txt:
+                return val <= u_max
+            return u_min <= val <= u_max
         return True
 
     wfh_map = {"Work from Office": "0", "Remote": "2", "Hybrid": "3"}
     wfh_params = "&".join(f"wfhType={wfh_map[m]}" for m in user_data["work_modes"] if m in wfh_map)
 
     try:
-        # Step A: Handle OTP Verification if returning from OTP input
         if otp_code:
             add_log(f"Entering Naukri security OTP ({otp_code})...")
             refresh_dashboard("🔐 Submitting OTP to Naukri...")
@@ -930,17 +932,15 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
             except Exception:
                 pass
         else:
-            # Step B: Try Saved Naukri Session Cookies First (Skips Password & OTP!)
             logged_in_via_cookie = False
             if st.session_state.naukri_cookies:
                 add_log("Checking saved Naukri login session cookies...")
                 refresh_dashboard("⚡ Restoring saved Naukri session...")
                 if restore_naukri_cookies(driver, st.session_state.naukri_cookies):
                     logged_in_via_cookie = True
-                    add_log("✅ Logged in automatically via saved session cookies (No OTP needed)!")
+                    add_log("✅ Logged in automatically via saved session cookies!")
                     refresh_dashboard("✅ Auto-logged in via saved session!")
 
-            # Step C: Email + Password Login if no active session cookies
             if not logged_in_via_cookie:
                 add_log("Logging in with Email ID & Password...")
                 refresh_dashboard("🔐 Logging in with Email ID & Password...")
@@ -987,7 +987,6 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                 human_sleep(7.5, 9.5)
                 refresh_dashboard("🔍 Login response received...")
 
-                # Check if Naukri triggered a Security OTP Verification screen after Password submit
                 pwd_still_visible = any(
                     b.is_displayed() for b in driver.find_elements(By.CSS_SELECTOR, "input#passwordField, input[type='password']")
                 )
@@ -1001,8 +1000,8 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                     p in body_lower for p in ["enter otp", "otp has been sent", "verification code", "verify your email", "verify your mobile"]
                 ):
                     waiting_for_otp = True
-                    add_log("⏸️ Naukri triggered a security OTP for new cloud login! Enter OTP in the yellow box at the top.")
-                    refresh_dashboard("⏸️ Enter Naukri OTP in the yellow box at the top of this page!")
+                    add_log("⏸️ Naukri triggered a security OTP! Enter OTP in the red box at the top.")
+                    refresh_dashboard("⏸️ Enter Naukri OTP in the red box at the top of this page!")
                     st.session_state.pending_otp = True
                     st.session_state.saved_user_payload = user_data
                     st.rerun()
@@ -1010,7 +1009,7 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                 if "nlogin/login" not in driver.current_url.lower():
                     try:
                         st.session_state.naukri_cookies = driver.get_cookies()
-                        add_log("✅ Logged in & saved session cookies for future OTP-free runs!")
+                        add_log("✅ Logged in & saved session cookies!")
                     except Exception:
                         pass
 
@@ -1048,6 +1047,7 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
 
             cards = driver.find_elements(By.CSS_SELECTOR, "div[data-job-id], div.srp-jobtuple-wrapper, div.cust-job-tuple, article.jobTuple")
             extracted_jobs = []
+            batch_seen = set()
             for c in cards:
                 try:
                     jid = c.get_attribute("data-job-id") or ""
@@ -1063,7 +1063,8 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                     if not jid:
                         m = re.search(r"-(\d{10,14})(?:\?|$)", href)
                         jid = m.group(1) if m else href
-                    if jid and jid not in session_seen_ids:
+                    if jid and jid not in session_seen_ids and jid not in batch_seen:
+                        batch_seen.add(jid)
                         extracted_jobs.append((jid, title, company, exp_str, href))
                 except Exception:
                     continue
@@ -1077,12 +1078,13 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                             continue
                         m = re.search(r"-(\d{10,14})(?:\?|$)", href)
                         jid = m.group(1) if m else href
-                        if jid not in session_seen_ids:
+                        if jid and jid not in session_seen_ids and jid not in batch_seen:
+                            batch_seen.add(jid)
                             extracted_jobs.append((jid, title, "Company", "", href))
                     except Exception:
                         continue
 
-            add_log(f"Found {len(extracted_jobs)} jobs for '{role}' in '{city}'.")
+            add_log(f"Found {len(extracted_jobs)} unique jobs for '{role}' in '{city}'.")
             refresh_dashboard(capture_screen=False)
 
             for jid, title, company, exp_str, url in extracted_jobs:
@@ -1164,7 +1166,7 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                         session_seen_ids.add(jid)
                         continue
 
-                    add_log(f"Applying Direct: {title} @ {company}")
+                    add_log(f"Applying Direct: {title} @ {company} ({exp_str})")
                     refresh_dashboard(f"📝 Applying to {title} @ {company}...")
                     driver.execute_script("arguments[0].click();", direct_btn)
                     human_sleep(2.5, 4.0)
@@ -1411,8 +1413,8 @@ if uploaded_resume is not None:
             st.session_state.inp_phone = parsed["phone"]
         if parsed["exp"] > 0:
             st.session_state.inp_total_exp = parsed["exp"]
-            st.session_state.inp_min_exp = max(0, parsed["exp"] - 1)
-            st.session_state.inp_max_exp = min(30, parsed["exp"] + 3)
+            st.session_state.inp_min_exp = max(0, parsed["exp"] - 2)
+            st.session_state.inp_max_exp = min(30, parsed["exp"] + 2)
         if parsed["company"]:
             st.session_state.inp_current_company = parsed["company"]
         if parsed["designation"]:
@@ -1448,7 +1450,7 @@ if saved_profile_file is not None:
             st.session_state.inp_roles = str(loaded.get("roles", ""))
             st.session_state.inp_locations = str(loaded.get("locations", "Bengaluru, Hyderabad"))
             st.session_state.inp_min_exp = max(0, min(30, int(loaded.get("min_exp_filter", 0))))
-            st.session_state.inp_max_exp = max(0, min(30, int(loaded.get("max_exp_filter", 5))))
+            st.session_state.inp_max_exp = max(0, min(30, int(loaded.get("max_exp_filter", 6))))
             valid_modes = [m for m in loaded.get("work_modes", ["Hybrid", "Remote"]) if m in ["Hybrid", "Remote", "Work from Office"]]
             st.session_state.inp_work_modes = valid_modes or ["Hybrid", "Remote"]
             if loaded.get("freshness") in ["Past 24 Hours", "Past 3 Days", "Past 7 Days"]:
@@ -1506,14 +1508,14 @@ with col2:
 with col3:
     with st.container(border=True):
         st.markdown('<div class="card-header">3. Job Search Filters</div>', unsafe_allow_html=True)
-        st.markdown('<div class="card-hint">Edit roles/cities or adjust filters anytime</div>', unsafe_allow_html=True)
+        st.markdown('<div class="card-hint">Matches any job whose exp range includes your target range</div>', unsafe_allow_html=True)
         roles_input = st.text_input("Target Job Roles *", key="inp_roles", placeholder="e.g. Data Engineer, AWS Data Engineer")
         locations_input = st.text_input("Preferred Cities *", key="inp_locations", placeholder="e.g. Bengaluru, Hyderabad")
         exp_c1, exp_c2 = st.columns(2)
         with exp_c1:
-            min_exp_filter = st.number_input("Min Job Exp", min_value=0, max_value=30, key="inp_min_exp")
+            min_exp_filter = st.number_input("Min Target Exp", min_value=0, max_value=30, key="inp_min_exp")
         with exp_c2:
-            max_exp_filter = st.number_input("Max Job Exp", min_value=0, max_value=30, key="inp_max_exp")
+            max_exp_filter = st.number_input("Max Target Exp", min_value=0, max_value=30, key="inp_max_exp")
         apply_mode = st.selectbox(
             "Apply Channel",
             ["All Jobs (Naukri Direct + External Sites)", "Naukri Direct Only", "External Sites Only"],
