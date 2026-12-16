@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import html
 import json
 import os
 import random
@@ -79,6 +80,18 @@ st.markdown(
         color: #64748b;
         margin-bottom: 0.7rem;
     }
+    .log-console {
+        height: 310px;
+        overflow-y: auto;
+        background-color: #0f172a;
+        color: #e2e8f0;
+        padding: 12px 14px;
+        border-radius: 10px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 12.5px;
+        line-height: 1.55;
+        border: 1px solid #1e293b;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -128,6 +141,7 @@ for key, default in {
     "pending_otp": False,
     "auto_resume_now": False,
     "saved_user_payload": None,
+    "last_screenshot": None,
 }.items():
     if key not in st.session_state:
         st.session_state[key] = default
@@ -147,6 +161,16 @@ def cleanup_driver():
 def add_log(msg):
     ts = time.strftime("%H:%M:%S")
     st.session_state.logs.append(f"[{ts}] {msg}")
+
+
+def render_scrollable_logs(container, logs_list):
+    if not logs_list:
+        body = "Ready. Upload Resume PDF above to auto-fill, then click Start."
+    else:
+        # Show latest logs at the top so user sees live progress immediately and can scroll down for older steps
+        lines_html = "<br>".join(html.escape(line) for line in reversed(logs_list[-80:]))
+        body = lines_html
+    container.markdown(f'<div class="log-console">{body}</div>', unsafe_allow_html=True)
 
 
 # ================= DEEP RESUME PARSER & AUTO-FILLER =================
@@ -418,12 +442,13 @@ def create_stealth_chrome_driver():
     options.add_argument("--disable-gpu")
     options.add_argument("--disable-extensions")
     options.add_argument("--lang=en-IN,en")
-    options.add_argument("--window-size=1920,1080")
+    options.add_argument("--window-size=1366,768")
     options.add_argument("--renderer-process-limit=2")
 
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
     options.add_experimental_option("useAutomationExtension", False)
 
+    # On Linux cloud servers run headless; on Windows/Mac desktop open visible Chrome window!
     if os.name != "nt":
         options.add_argument("--headless=new")
 
@@ -761,7 +786,7 @@ def process_external_ats_tab(driver, main_handle, user_data, resume_info, temp_r
 
 
 # ================= MAIN DYNAMIC APPLICATION LOOP =================
-def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progress_bar, metric_box, table_box, log_box, otp_code=""):
+def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progress_bar, metric_box, table_box, log_box, screen_box, otp_code=""):
     temp_resume_path = ""
     if resume_bytes and resume_name:
         safe_name = f"tmp_{int(time.time())}_{re.sub(r'[^a-zA-Z0-9._-]', '_', resume_name)}"
@@ -779,7 +804,17 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
     pending_q_obj = None
     waiting_for_otp = False
 
-    def refresh_dashboard(banner_msg=""):
+    if otp_code and st.session_state.active_driver is not None:
+        driver = st.session_state.active_driver
+    else:
+        cleanup_driver()
+        add_log(
+            f"Loaded {user_data['full_name']} | Skills: {len(resume_info['skills'])} | Degree: {resume_info['degree']} | Mode: {user_data['apply_mode']}"
+        )
+        driver = create_stealth_chrome_driver()
+        st.session_state.active_driver = driver
+
+    def refresh_dashboard(banner_msg="", capture_screen=True):
         if banner_msg:
             st.session_state.status_banner = banner_msg
             status_box.info(banner_msg)
@@ -795,18 +830,14 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                 use_container_width=True,
                 hide_index=True,
             )
-        log_box.code("\n".join(st.session_state.logs[-25:]), language="text")
-
-    # Reuse existing driver if resuming from OTP submission
-    if otp_code and st.session_state.active_driver is not None:
-        driver = st.session_state.active_driver
-    else:
-        cleanup_driver()
-        add_log(
-            f"Loaded {user_data['full_name']} | Skills: {len(resume_info['skills'])} | Degree: {resume_info['degree']} | Mode: {user_data['apply_mode']}"
-        )
-        driver = create_stealth_chrome_driver()
-        st.session_state.active_driver = driver
+        render_scrollable_logs(log_box, st.session_state.logs)
+        if capture_screen and driver is not None:
+            try:
+                png = driver.get_screenshot_as_png()
+                st.session_state.last_screenshot = png
+                screen_box.image(png, caption=f"Live Browser Screen ({time.strftime('%H:%M:%S')})", use_container_width=True)
+            except Exception:
+                pass
 
     def check_quota_expired():
         body = (driver.find_element(By.TAG_NAME, "body").text or "").lower()
@@ -859,11 +890,13 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                     driver.execute_script("arguments[0].click();", btn)
                     break
             human_sleep(6.0, 8.0)
+            refresh_dashboard("⏳ Checking OTP verification result...")
         else:
             add_log("Opening Naukri login page...")
-            refresh_dashboard("🔐 Logging in to Naukri...")
+            refresh_dashboard("🔐 Opening Naukri login page...")
             driver.get("https://www.naukri.com/nlogin/login")
             human_sleep(4.0, 6.0)
+            refresh_dashboard("🔐 Entering login credentials...")
 
             for box in driver.find_elements(By.CSS_SELECTOR, "input#usernameField, input[placeholder*='Email ID'], input[type='text']"):
                 if box.is_displayed():
@@ -879,19 +912,21 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
             add_log("Waiting 10 seconds to verify login...")
             refresh_dashboard("⏳ Verifying Naukri login...")
             human_sleep(9.0, 11.0)
+            refresh_dashboard("🔍 Login response received (check Live Screen on right)...")
 
             login_body = (driver.find_element(By.TAG_NAME, "body").text or "").lower()
             if any(w in login_body for w in ["enter otp", "one time password", "verification code", "verify your email", "verify mobile"]):
                 waiting_for_otp = True
-                add_log("⏸️ Naukri requested OTP verification for cloud login. Please enter OTP above!")
+                add_log("⏸️ Naukri requested OTP verification! Please enter OTP in the yellow box above.")
+                refresh_dashboard("⏸️ Naukri requested OTP! Enter code in the box above.")
                 st.session_state.pending_otp = True
                 st.session_state.saved_user_payload = user_data
                 st.rerun()
 
             if "nlogin/login" in driver.current_url.lower():
-                add_log("⚠️ Still on login page — please verify your Naukri Email/Password are correct.")
+                add_log("⚠️ Still on login page — check Live Screen View on the right for wrong password / captcha / block.")
             else:
-                add_log(f"✅ Login session active ({driver.title[:45]}).")
+                add_log(f"✅ Login successful ({driver.title[:45]}).")
 
         for loop_idx, (role, city) in enumerate(search_pairs, start=1):
             if st.session_state.applied_count >= user_data["max_jobs"]:
@@ -911,6 +946,7 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
             driver.get(search_url)
             human_sleep(5.5, 7.5)
             check_quota_expired()
+            refresh_dashboard(f"📋 Loaded search page for {role} in {city}...")
 
             try:
                 WebDriverWait(driver, 14).until(
@@ -919,7 +955,7 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                     )
                 )
             except TimeoutException:
-                add_log(f"No job cards loaded for '{role}' in '{city}' (Page: {driver.title[:40]}).")
+                add_log(f"No job cards loaded for '{role}' in '{city}' (Page title: {driver.title[:45]}).")
                 refresh_dashboard()
                 continue
 
@@ -945,7 +981,6 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                 except Exception:
                     continue
 
-            # Fallback direct link scan if card wrapper class changed
             if not extracted_jobs:
                 for lk in driver.find_elements(By.CSS_SELECTOR, "a.title, a[href*='job-listings']"):
                     try:
@@ -961,7 +996,7 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                         continue
 
             add_log(f"Found {len(extracted_jobs)} jobs for '{role}' in '{city}'.")
-            refresh_dashboard()
+            refresh_dashboard(capture_screen=False)
 
             for jid, title, company, exp_str, url in extracted_jobs:
                 if st.session_state.applied_count >= user_data["max_jobs"]:
@@ -970,13 +1005,13 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                 if any(b in company.lower() for b in blacklist_terms):
                     session_seen_ids.add(jid)
                     add_log(f"Skipped (Excluded Company): {company}")
-                    refresh_dashboard()
+                    refresh_dashboard(capture_screen=False)
                     continue
 
                 if exp_str and not is_exp_within_user_range(exp_str):
                     session_seen_ids.add(jid)
                     add_log(f"Skipped (Exp {exp_str} outside {user_data['min_exp_filter']}-{user_data['max_exp_filter']} yrs): {title}")
-                    refresh_dashboard()
+                    refresh_dashboard(capture_screen=False)
                     continue
 
                 try:
@@ -1006,7 +1041,7 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                         if apply_mode == "Naukri Direct Only":
                             session_seen_ids.add(jid)
                             add_log(f"Skipped (External site disabled): {title}")
-                            refresh_dashboard()
+                            refresh_dashboard(capture_screen=False)
                             continue
 
                         main_tab = driver.current_window_handle
@@ -1047,6 +1082,7 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                     driver.execute_script("arguments[0].click();", direct_btn)
                     human_sleep(2.5, 4.0)
                     check_quota_expired()
+                    refresh_dashboard(f"💬 Answering chatbot for {title}...")
 
                     last_q = ""
                     repeats = 0
@@ -1084,7 +1120,7 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                             opt_list = [r.text.strip() for r in radios]
                             ans = smart_answer(q_txt, user_data, resume_info, opt_list)
                             add_log(f"  Q: {q_txt} -> {ans}")
-                            refresh_dashboard()
+                            refresh_dashboard(capture_screen=False)
                             if ans is None:
                                 raise UnknownQuestionSignal(q_txt, opt_list, title, company, url)
                             chosen = next((r for r in radios if ans.lower() in r.text.strip().lower()), radios[0])
@@ -1103,7 +1139,7 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                         if boxes:
                             ans = smart_answer(q_txt, user_data, resume_info)
                             add_log(f"  Q: {q_txt} -> {ans}")
-                            refresh_dashboard()
+                            refresh_dashboard(capture_screen=False)
                             if ans is None:
                                 raise UnknownQuestionSignal(q_txt, [], title, company, url)
                             type_human(driver, boxes[-1], ans)
@@ -1132,7 +1168,7 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
                         add_log(f"✅ Applied Direct ({st.session_state.applied_count}/{user_data['max_jobs']}): {title} @ {company}")
                         refresh_dashboard()
 
-                    refresh_dashboard("☕ Cooldown pause before next job...")
+                    refresh_dashboard("☕ Cooldown pause before next job...", capture_screen=False)
                     human_sleep(12.0, 20.0)
 
                 except UnknownQuestionSignal as uq:
@@ -1183,13 +1219,13 @@ st.markdown(
     <div class="hero-card">
         <div class="hero-title">🚀 AutoApply AI — 1-Upload Smart Job Copilot</div>
         <div class="hero-sub">
-            Upload your Resume PDF to auto-fill everything in 1 second. Runs in the background on our cloud server — watch live progress in the Logs &amp; Report tabs below.
+            Upload your Resume PDF to auto-fill everything in 1 second. Watch the Live Browser Screen &amp; Scrollable Logs below to see every login, OTP, and application step in real time.
         </div>
         <div class="step-row">
             <span class="step-pill">📄 1. Upload Resume PDF (Auto-Fills Form)</span>
             <span class="step-pill">✏️ 2. Review / Edit Any Detail</span>
-            <span class="step-pill">🌐 3. Applies to Naukri + External Sites</span>
-            <span class="step-pill">❓ Asks You If OTP or New Question Appears</span>
+            <span class="step-pill">🖥️ 3. Live Browser Screen + Scrollable Logs</span>
+            <span class="step-pill">❓ Prompts You For OTP or New Questions</span>
         </div>
     </div>
     """,
@@ -1462,7 +1498,7 @@ if active_resume_bytes:
         if preview_info["skills"]:
             st.write("**Skills Used for Answering:** " + ", ".join(s.upper() if len(s) <= 3 else s.title() for s in preview_info["skills"]))
 
-# ================= LIVE PROGRESS & RESULTS TABS =================
+# ================= LIVE PROGRESS, SCROLLABLE LOGS & LIVE SCREEN VIEW =================
 prog_col, met_col = st.columns([3, 1])
 with prog_col:
     progress_placeholder = st.progress(min(1.0, st.session_state.applied_count / max(1, max_jobs)))
@@ -1470,28 +1506,34 @@ with met_col:
     metric_placeholder = st.empty()
     metric_placeholder.metric("Applications Submitted", f"{st.session_state.applied_count} / {max_jobs}")
 
-tab_logs, tab_report = st.tabs(["🖥️ Live Execution Logs", "📊 Applied Jobs Report"])
+live_c1, live_c2 = st.columns([1.15, 1], gap="medium")
 
-with tab_logs:
+with live_c1:
+    st.markdown("**🖥️ Live Execution Logs (Newest on Top — Scrollable)**")
     log_placeholder = st.empty()
-    log_placeholder.code(
-        "\n".join(st.session_state.logs[-25:]) if st.session_state.logs else "Ready. Upload Resume PDF above to auto-fill, then click Start.",
-        language="text",
-    )
+    render_scrollable_logs(log_placeholder, st.session_state.logs)
 
-with tab_report:
-    table_placeholder = st.empty()
-    if st.session_state.applied_records:
-        df_out = pd.DataFrame(st.session_state.applied_records)
-        table_placeholder.dataframe(df_out, use_container_width=True, hide_index=True)
-        st.download_button(
-            "⬇️ Download Report (CSV)",
-            data=df_out.to_csv(index=False).encode("utf-8"),
-            file_name="applied_jobs_report.csv",
-            mime="text/csv",
-        )
+with live_c2:
+    st.markdown("**👁️ Live Browser Screen View (Shows Login / OTP / Page State)**")
+    screen_placeholder = st.empty()
+    if st.session_state.last_screenshot:
+        screen_placeholder.image(st.session_state.last_screenshot, caption="Last Captured Browser Screen", use_container_width=True)
     else:
-        table_placeholder.info("Submitted jobs (Naukri Direct & External ATS) will appear here in real time.")
+        screen_placeholder.info("When you click Start, the live Naukri browser screen will appear right here so you can see login & applications in real time.")
+
+st.markdown("**📊 Applied Jobs Report**")
+table_placeholder = st.empty()
+if st.session_state.applied_records:
+    df_out = pd.DataFrame(st.session_state.applied_records)
+    table_placeholder.dataframe(df_out, use_container_width=True, hide_index=True)
+    st.download_button(
+        "⬇️ Download Report (CSV)",
+        data=df_out.to_csv(index=False).encode("utf-8"),
+        file_name="applied_jobs_report.csv",
+        mime="text/csv",
+    )
+else:
+    table_placeholder.info("Submitted jobs (Naukri Direct & External ATS) will appear here in real time.")
 
 # ================= EXECUTION TRIGGER =================
 submitted_otp = st.session_state.pop("submitted_otp_code", "")
@@ -1505,6 +1547,7 @@ if submitted_otp and st.session_state.saved_user_payload:
         metric_placeholder,
         table_placeholder,
         log_placeholder,
+        screen_placeholder,
         otp_code=submitted_otp,
     )
 
@@ -1519,6 +1562,7 @@ if st.session_state.auto_resume_now and st.session_state.saved_user_payload:
         metric_placeholder,
         table_placeholder,
         log_placeholder,
+        screen_placeholder,
     )
 
 if start_btn:
@@ -1555,6 +1599,7 @@ if start_btn:
         st.session_state.seen_job_ids = set()
         st.session_state.pending_question = None
         st.session_state.pending_otp = False
+        st.session_state.last_screenshot = None
 
         user_payload = {
             "full_name": full_name.strip(),
@@ -1588,4 +1633,5 @@ if start_btn:
             metric_placeholder,
             table_placeholder,
             log_placeholder,
+            screen_placeholder,
         )
