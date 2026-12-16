@@ -138,9 +138,11 @@ for key, default in {
     "saved_resume_name": "",
     "seen_job_ids": set(),
     "pending_question": None,
+    "pending_otp": False,
     "auto_resume_now": False,
     "saved_user_payload": None,
     "last_screenshot": None,
+    "naukri_cookies": [],
 }.items():
     if key not in st.session_state:
         st.session_state[key] = default
@@ -477,6 +479,32 @@ def create_stealth_chrome_driver():
     return drv
 
 
+def restore_naukri_cookies(driver, cookies_list):
+    if not cookies_list:
+        return False
+    try:
+        driver.get("https://www.naukri.com/")
+        human_sleep(2.5, 3.5)
+        for ck in cookies_list:
+            clean_ck = {k: v for k, v in ck.items() if k in ("name", "value", "domain", "path", "secure", "httpOnly", "expiry")}
+            if "expiry" in clean_ck:
+                try:
+                    clean_ck["expiry"] = int(clean_ck["expiry"])
+                except Exception:
+                    clean_ck.pop("expiry", None)
+            try:
+                driver.add_cookie(clean_ck)
+            except Exception:
+                continue
+        driver.get("https://www.naukri.com/mnjuser/homepage")
+        human_sleep(4.0, 5.5)
+        if "nlogin" not in driver.current_url.lower() and "homepage" in driver.current_url.lower():
+            return True
+    except Exception:
+        pass
+    return False
+
+
 # ================= SMART RESUME + USER DATA ANSWERING ENGINE =================
 def smart_answer(question_raw, user_data, resume_info, options_list=None):
     q = re.sub(r"\s+", " ", (question_raw or "")).strip().lower()
@@ -783,7 +811,7 @@ def process_external_ats_tab(driver, main_handle, user_data, resume_info, temp_r
 
 
 # ================= MAIN DYNAMIC APPLICATION LOOP =================
-def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progress_bar, metric_box, table_box, log_box, screen_box):
+def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progress_bar, metric_box, table_box, log_box, screen_box, otp_code=""):
     temp_resume_path = ""
     if resume_bytes and resume_name:
         safe_name = f"tmp_{int(time.time())}_{re.sub(r'[^a-zA-Z0-9._-]', '_', resume_name)}"
@@ -799,13 +827,17 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
 
     session_seen_ids = st.session_state.seen_job_ids
     pending_q_obj = None
+    waiting_for_otp = False
 
-    cleanup_driver()
-    add_log(
-        f"Loaded {user_data['full_name']} | Skills: {len(resume_info['skills'])} | Degree: {resume_info['degree']} | Mode: {user_data['apply_mode']}"
-    )
-    driver = create_stealth_chrome_driver()
-    st.session_state.active_driver = driver
+    if otp_code and st.session_state.active_driver is not None:
+        driver = st.session_state.active_driver
+    else:
+        cleanup_driver()
+        add_log(
+            f"Loaded {user_data['full_name']} | Skills: {len(resume_info['skills'])} | Degree: {resume_info['degree']} | Mode: {user_data['apply_mode']}"
+        )
+        driver = create_stealth_chrome_driver()
+        st.session_state.active_driver = driver
 
     def refresh_dashboard(banner_msg="", capture_screen=True):
         if banner_msg:
@@ -864,62 +896,125 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
     wfh_params = "&".join(f"wfhType={wfh_map[m]}" for m in user_data["work_modes"] if m in wfh_map)
 
     try:
-        # 1. Pure Email ID & Password Login (Never uses Mobile Number or OTP Login)
-        add_log("Opening Naukri Email/Password login page...")
-        refresh_dashboard("🔐 Logging in with Email ID & Password...")
-        driver.get("https://www.naukri.com/nlogin/login")
-        human_sleep(3.5, 5.5)
+        # Step A: Handle OTP Verification if returning from OTP input
+        if otp_code:
+            add_log(f"Entering Naukri security OTP ({otp_code})...")
+            refresh_dashboard("🔐 Submitting OTP to Naukri...")
+            otp_boxes = [
+                b for b in driver.find_elements(
+                    By.CSS_SELECTOR,
+                    "input[maxlength='1'], input[type='tel'], input[type='number'], input[autocomplete='one-time-code'], input[placeholder*='OTP' i], input[placeholder*='code' i], input[type='text']",
+                )
+                if b.is_displayed() and b.get_attribute("id") != "usernameField"
+            ]
+            if len(otp_boxes) >= 4 and len(otp_code) >= 4:
+                for idx, digit in enumerate(otp_code[:len(otp_boxes)]):
+                    otp_boxes[idx].click()
+                    otp_boxes[idx].send_keys(digit)
+                    time.sleep(0.1)
+            elif otp_boxes:
+                type_human(driver, otp_boxes[0], otp_code)
+                otp_boxes[0].send_keys(Keys.RETURN)
 
-        # Ensure Email/Password form is active if page defaulted to OTP view
-        for switch_el in driver.find_elements(By.CSS_SELECTOR, "a, button, span, div"):
-            txt = (switch_el.text or "").strip().lower()
-            if switch_el.is_displayed() and txt in ("use email", "login with password", "use email id / username"):
-                driver.execute_script("arguments[0].click();", switch_el)
-                human_sleep(1.0, 1.5)
-                break
-
-        email_entered = False
-        for box in driver.find_elements(By.CSS_SELECTOR, "input#usernameField, input[placeholder*='Email ID'], input[placeholder*='Username'], input[type='text']"):
-            if box.is_displayed():
-                type_human(driver, box, user_data["email"])
-                email_entered = True
-                break
-
-        pwd_entered = False
-        for box in driver.find_elements(By.CSS_SELECTOR, "input#passwordField, input[type='password']"):
-            if box.is_displayed():
-                type_human(driver, box, user_data["password"])
-                pwd_entered = True
-                break
-
-        # Click the primary Login button (explicitly skipping any 'Use OTP' button)
-        clicked_login = False
-        for btn in driver.find_elements(By.CSS_SELECTOR, "button[type='submit'], button.blue-btn, button[class*='loginButton'], button"):
-            if not btn.is_displayed() or not btn.is_enabled():
-                continue
-            b_txt = (btn.text or "").strip().lower()
-            if b_txt == "login" and "otp" not in b_txt:
-                driver.execute_script("arguments[0].click();", btn)
-                clicked_login = True
-                break
-
-        if not clicked_login and pwd_entered:
-            for box in driver.find_elements(By.CSS_SELECTOR, "input#passwordField, input[type='password']"):
-                if box.is_displayed():
-                    box.send_keys(Keys.RETURN)
+            for btn in driver.find_elements(By.CSS_SELECTOR, "button[type='submit'], button"):
+                b_txt = (btn.text or "").strip().lower()
+                if btn.is_displayed() and any(w in b_txt for w in ["verify", "submit", "confirm", "login", "continue"]) and "resend" not in b_txt:
+                    driver.execute_script("arguments[0].click();", btn)
                     break
 
-        add_log(f"Submitted Email ({user_data['email']}) & Password. Waiting 8 seconds...")
-        refresh_dashboard("⏳ Verifying Email & Password login...")
-        human_sleep(7.0, 9.0)
-        refresh_dashboard("🔍 Login completed — starting job search...")
-
-        if "nlogin/login" in driver.current_url.lower():
-            add_log("⚠️ Still on login page — check Live Screen on the right (verify Email/Password).")
+            human_sleep(6.0, 8.0)
+            refresh_dashboard("🔍 OTP submitted — checking login session...")
+            try:
+                st.session_state.naukri_cookies = driver.get_cookies()
+                add_log("✅ Session cookies captured! Download 'Save Profile (.json)' so future runs skip OTP.")
+            except Exception:
+                pass
         else:
-            add_log(f"✅ Logged in with Email & Password ({driver.title[:45]}).")
+            # Step B: Try Saved Naukri Session Cookies First (Skips Password & OTP!)
+            logged_in_via_cookie = False
+            if st.session_state.naukri_cookies:
+                add_log("Checking saved Naukri login session cookies...")
+                refresh_dashboard("⚡ Restoring saved Naukri session...")
+                if restore_naukri_cookies(driver, st.session_state.naukri_cookies):
+                    logged_in_via_cookie = True
+                    add_log("✅ Logged in automatically via saved session cookies (No OTP needed)!")
+                    refresh_dashboard("✅ Auto-logged in via saved session!")
 
-        # 2. Dynamic Role x City Search Loops
+            # Step C: Email + Password Login if no active session cookies
+            if not logged_in_via_cookie:
+                add_log("Logging in with Email ID & Password...")
+                refresh_dashboard("🔐 Logging in with Email ID & Password...")
+                driver.get("https://www.naukri.com/nlogin/login")
+                human_sleep(3.5, 5.5)
+
+                for switch_el in driver.find_elements(By.CSS_SELECTOR, "a, button, span, div"):
+                    txt = (switch_el.text or "").strip().lower()
+                    if switch_el.is_displayed() and txt in ("use email", "login with password", "use email id / username"):
+                        driver.execute_script("arguments[0].click();", switch_el)
+                        human_sleep(1.0, 1.5)
+                        break
+
+                for box in driver.find_elements(By.CSS_SELECTOR, "input#usernameField, input[placeholder*='Email ID'], input[placeholder*='Username'], input[type='text']"):
+                    if box.is_displayed():
+                        type_human(driver, box, user_data["email"])
+                        break
+
+                pwd_entered = False
+                for box in driver.find_elements(By.CSS_SELECTOR, "input#passwordField, input[type='password']"):
+                    if box.is_displayed():
+                        type_human(driver, box, user_data["password"])
+                        pwd_entered = True
+                        break
+
+                clicked_login = False
+                for btn in driver.find_elements(By.CSS_SELECTOR, "button[type='submit'], button.blue-btn, button[class*='loginButton'], button"):
+                    if not btn.is_displayed() or not btn.is_enabled():
+                        continue
+                    b_txt = (btn.text or "").strip().lower()
+                    if b_txt == "login" and "otp" not in b_txt:
+                        driver.execute_script("arguments[0].click();", btn)
+                        clicked_login = True
+                        break
+
+                if not clicked_login and pwd_entered:
+                    for box in driver.find_elements(By.CSS_SELECTOR, "input#passwordField, input[type='password']"):
+                        if box.is_displayed():
+                            box.send_keys(Keys.RETURN)
+                            break
+
+                add_log("Waiting 8 seconds for Naukri login response...")
+                refresh_dashboard("⏳ Verifying Email & Password login...")
+                human_sleep(7.5, 9.5)
+                refresh_dashboard("🔍 Login response received...")
+
+                # Check if Naukri triggered a Security OTP Verification screen after Password submit
+                pwd_still_visible = any(
+                    b.is_displayed() for b in driver.find_elements(By.CSS_SELECTOR, "input#passwordField, input[type='password']")
+                )
+                body_lower = (driver.find_element(By.TAG_NAME, "body").text or "").lower()
+                otp_box_visible = any(
+                    b.is_displayed()
+                    for b in driver.find_elements(By.CSS_SELECTOR, "input[maxlength='1'], input[autocomplete='one-time-code'], input[placeholder*='OTP' i]")
+                )
+
+                if (not pwd_still_visible and "nlogin" in driver.current_url.lower()) or otp_box_visible or any(
+                    p in body_lower for p in ["enter otp", "otp has been sent", "verification code", "verify your email", "verify your mobile"]
+                ):
+                    waiting_for_otp = True
+                    add_log("⏸️ Naukri triggered a security OTP for new cloud login! Enter OTP in the yellow box at the top.")
+                    refresh_dashboard("⏸️ Enter Naukri OTP in the yellow box at the top of this page!")
+                    st.session_state.pending_otp = True
+                    st.session_state.saved_user_payload = user_data
+                    st.rerun()
+
+                if "nlogin/login" not in driver.current_url.lower():
+                    try:
+                        st.session_state.naukri_cookies = driver.get_cookies()
+                        add_log("✅ Logged in & saved session cookies for future OTP-free runs!")
+                    except Exception:
+                        pass
+
+        # Dynamic Role x City Search Loops
         for loop_idx, (role, city) in enumerate(search_pairs, start=1):
             if st.session_state.applied_count >= user_data["max_jobs"]:
                 break
@@ -1183,7 +1278,7 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
             if pending_q_obj:
                 break
 
-        if not pending_q_obj:
+        if not pending_q_obj and not waiting_for_otp:
             add_log(f"Completed! Total jobs applied: {st.session_state.applied_count}")
             refresh_dashboard(f"✅ Completed! Applied to {st.session_state.applied_count} jobs.")
 
@@ -1191,7 +1286,8 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, progr
         add_log(f"🛑 {qe}")
         refresh_dashboard(f"🛑 {qe}")
     finally:
-        cleanup_driver()
+        if not waiting_for_otp:
+            cleanup_driver()
         if temp_resume_path and os.path.exists(temp_resume_path):
             try:
                 os.remove(temp_resume_path)
@@ -1210,18 +1306,36 @@ st.markdown(
     <div class="hero-card">
         <div class="hero-title">🚀 AutoApply AI — 1-Upload Smart Job Copilot</div>
         <div class="hero-sub">
-            Upload your Resume PDF to auto-fill everything in 1 second. Logs in directly with your Email ID &amp; Password and applies across Naukri &amp; External Sites.
+            Upload your Resume PDF to auto-fill everything in 1 second. Saves your Naukri session cookies inside your .json profile so future runs skip OTP!
         </div>
         <div class="step-row">
             <span class="step-pill">📄 1. Upload Resume PDF (Auto-Fills Form)</span>
-            <span class="step-pill">🔐 2. Email ID &amp; Password Login</span>
-            <span class="step-pill">🖥️ 3. Live Browser Screen + Scrollable Logs</span>
-            <span class="step-pill">❓ Asks You If Any New Question Appears</span>
+            <span class="step-pill">🔐 2. Verify OTP Once &amp; Save .json</span>
+            <span class="step-pill">⚡ 3. Future Runs Auto-Login Without OTP</span>
+            <span class="step-pill">🖥️ 4. Live Browser Screen + Scrollable Logs</span>
         </div>
     </div>
     """,
     unsafe_allow_html=True,
 )
+
+# ================= TOP-OF-PAGE OTP BOX (WHEN NAUKRI REQUESTS SECURITY OTP) =================
+if st.session_state.pending_otp:
+    with st.container(border=True):
+        st.error("🔐 **Naukri Security OTP Required** — Do NOT refresh this page! Enter the OTP sent to your email/SMS below:")
+        otp_c1, otp_c2 = st.columns([2, 1])
+        with otp_c1:
+            entered_otp = st.text_input("Enter Naukri OTP Code:", key="naukri_otp_box", placeholder="e.g. 123456")
+        with otp_c2:
+            st.write("")
+            st.write("")
+            if st.button("✅ Verify OTP & Continue", type="primary", use_container_width=True):
+                if entered_otp.strip():
+                    st.session_state.pending_otp = False
+                    st.session_state["submitted_otp_code"] = entered_otp.strip()
+                    st.rerun()
+                else:
+                    st.error("Please enter the OTP code.")
 
 # ================= HUMAN-IN-THE-LOOP UNKNOWN QUESTION PROMPT =================
 if st.session_state.pending_question:
@@ -1267,7 +1381,7 @@ with st.container(border=True):
         )
     with up_c2:
         saved_profile_file = st.file_uploader(
-            "⚡ Or Load Saved Profile (.json) for 1-Click Daily Reuse",
+            "⚡ Or Load Saved Profile (.json) for 1-Click OTP-Free Login",
             type=["json"],
         )
     with up_c3:
@@ -1276,6 +1390,7 @@ with st.container(border=True):
         if st.button("⏹️ Stop Bot", use_container_width=True):
             cleanup_driver()
             st.session_state.pending_question = None
+            st.session_state.pending_otp = False
             st.session_state.auto_resume_now = False
             add_log("⏹️ Bot stopped manually by user.")
             st.session_state.status_banner = "⏹️ Bot stopped manually."
@@ -1343,13 +1458,15 @@ if saved_profile_file is not None:
             st.session_state.inp_blacklist = str(loaded.get("blacklist", ""))
             st.session_state.inp_max_jobs = max(1, min(25, int(loaded.get("max_jobs", 10))))
             st.session_state.inp_custom_qa = str(loaded.get("custom_qa", ""))
+            st.session_state.naukri_cookies = loaded.get("naukri_cookies", [])
 
             if loaded.get("resume_b64") and loaded.get("resume_name"):
                 st.session_state.saved_resume_bytes = base64.b64decode(loaded["resume_b64"])
                 st.session_state.saved_resume_name = str(loaded["resume_name"])
 
             st.session_state.loaded_profile_hash = file_hash
-            st.success(f"⚡ Loaded saved profile & resume for **{st.session_state.inp_full_name or 'user'}**! Click **Start Dynamic Auto-Apply** below.")
+            cookie_msg = " (with saved login cookies!)" if st.session_state.naukri_cookies else ""
+            st.success(f"⚡ Loaded saved profile{cookie_msg} for **{st.session_state.inp_full_name or 'user'}**! Click **Start Dynamic Auto-Apply** below.")
         except Exception:
             st.error("Invalid profile JSON file.")
 
@@ -1369,7 +1486,7 @@ col1, col2, col3 = st.columns(3, gap="medium")
 with col1:
     with st.container(border=True):
         st.markdown('<div class="card-header">1. Email Login &amp; Contact</div>', unsafe_allow_html=True)
-        st.markdown('<div class="card-hint">Logs in with Email &amp; Password only (no mobile OTP login)</div>', unsafe_allow_html=True)
+        st.markdown('<div class="card-hint">Logs in via Email ID &amp; Password</div>', unsafe_allow_html=True)
         full_name = st.text_input("Full Name *", key="inp_full_name", placeholder="Auto-filled from resume")
         email = st.text_input("Naukri Login Email ID *", key="inp_email", placeholder="Auto-filled from resume")
         password = st.text_input("Naukri Password *", type="password", key="inp_password", placeholder="Enter Naukri password")
@@ -1451,11 +1568,12 @@ export_data = {
     "custom_qa": custom_qa_text,
     "resume_name": active_resume_name or "",
     "resume_b64": base64.b64encode(active_resume_bytes).decode("utf-8") if active_resume_bytes else "",
+    "naukri_cookies": st.session_state.naukri_cookies,
 }
 
 with act_c2:
     st.download_button(
-        "⬇️ Save Profile (.json)",
+        "⬇️ Save Profile & Login Session (.json)",
         data=json.dumps(export_data, indent=2).encode("utf-8"),
         file_name="my_autoapply_profile.json",
         mime="application/json",
@@ -1508,6 +1626,21 @@ else:
     table_placeholder.info("Submitted jobs (Naukri Direct & External ATS) will appear here in real time.")
 
 # ================= EXECUTION TRIGGER =================
+submitted_otp = st.session_state.pop("submitted_otp_code", "")
+if submitted_otp and st.session_state.saved_user_payload:
+    run_dynamic_job_loop(
+        st.session_state.saved_user_payload,
+        active_resume_bytes,
+        active_resume_name,
+        status_placeholder,
+        progress_placeholder,
+        metric_placeholder,
+        table_placeholder,
+        log_placeholder,
+        screen_placeholder,
+        otp_code=submitted_otp,
+    )
+
 if st.session_state.auto_resume_now and st.session_state.saved_user_payload:
     st.session_state.auto_resume_now = False
     run_dynamic_job_loop(
@@ -1555,6 +1688,7 @@ if start_btn:
         st.session_state.applied_records = []
         st.session_state.seen_job_ids = set()
         st.session_state.pending_question = None
+        st.session_state.pending_otp = False
         st.session_state.last_screenshot = None
 
         user_payload = {
