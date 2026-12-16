@@ -1,3 +1,6 @@
+import base64
+import hashlib
+import json
 import os
 import random
 import re
@@ -13,7 +16,7 @@ from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.support.ui import Select, WebDriverWait
+from selenium.webdriver.support.ui import WebDriverWait
 
 # ================= PAGE CONFIG =================
 st.set_page_config(
@@ -22,7 +25,38 @@ st.set_page_config(
     layout="wide",
 )
 
-# ================= SESSION STATE INIT =================
+# ================= DEFAULT WIDGET STATE =================
+FORM_DEFAULTS = {
+    "inp_full_name": "",
+    "inp_email": "",
+    "inp_password": "",
+    "inp_phone": "",
+    "inp_current_company": "",
+    "inp_previous_company": "",
+    "inp_current_designation": "",
+    "inp_total_exp": 0,
+    "inp_relevant_exp": 0,
+    "inp_current_ctc": "",
+    "inp_expected_ctc": "",
+    "inp_roles": "",
+    "inp_locations": "",
+    "inp_min_exp": 0,
+    "inp_max_exp": 5,
+    "inp_work_modes": ["Hybrid", "Remote"],
+    "inp_freshness": "Past 24 Hours",
+    "inp_notice_days": 0,
+    "inp_lwd": "",
+    "inp_max_jobs": 10,
+    "inp_degree": "",
+    "inp_grad_year": "",
+    "inp_headless": True,
+    "inp_custom_qa": "",
+}
+
+for k, v in FORM_DEFAULTS.items():
+    if k not in st.session_state:
+        st.session_state[k] = v
+
 for key, default in {
     "running": False,
     "logs": [],
@@ -30,6 +64,9 @@ for key, default in {
     "applied_records": [],
     "active_driver": None,
     "status_banner": "",
+    "loaded_profile_hash": "",
+    "saved_resume_bytes": None,
+    "saved_resume_name": "",
 }.items():
     if key not in st.session_state:
         st.session_state[key] = default
@@ -349,7 +386,7 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, metri
 
     resume_info = parse_uploaded_resume(temp_resume_path)
     add_log(
-        f"Loaded user profile ({user_data['full_name']}) | Detected {len(resume_info['skills'])} skills from uploaded resume."
+        f"Loaded user profile ({user_data['full_name']}) | Detected {len(resume_info['skills'])} skills from resume."
     )
 
     search_pairs = [(r, loc) for r in user_data["roles"] for loc in user_data["locations"]]
@@ -629,18 +666,68 @@ def run_dynamic_job_loop(user_data, resume_bytes, resume_name, status_box, metri
 # ================= PUBLIC WEB UI =================
 st.title("🚀 AutoApply AI — Automated Job Application Portal")
 st.markdown(
-    "Enter your details, upload your resume, and configure your search loops. "
-    "All answers and job searches are generated dynamically from **your inputs**."
+    "Fill your details once and download your **Profile File (`.json`)**. "
+    "Next day, upload that single file to auto-fill everything in 1 click—zero data is stored on our server."
 )
 
-top_col1, top_col2 = st.columns([1, 3])
-with top_col1:
-    if st.button("⏹️ Stop Running Bot", use_container_width=True):
-        cleanup_driver()
-        add_log("⏹️ Bot stopped manually by user.")
-        st.session_state.status_banner = "⏹️ Bot stopped manually."
+# Quick Profile Loader for Returning Daily Users
+with st.container(border=True):
+    q_col1, q_col2 = st.columns([2, 1])
+    with q_col1:
+        saved_profile_file = st.file_uploader(
+            "⚡ Returning User? Upload Your Saved Profile (.json) to Auto-Fill Form & Resume",
+            type=["json"],
+        )
+    with q_col2:
+        st.write("")
+        if st.button("⏹️ Stop Running Bot", use_container_width=True):
+            cleanup_driver()
+            add_log("⏹️ Bot stopped manually by user.")
+            st.session_state.status_banner = "⏹️ Bot stopped manually."
 
-status_placeholder = top_col2.empty()
+if saved_profile_file is not None:
+    raw_bytes = saved_profile_file.getvalue()
+    file_hash = hashlib.md5(raw_bytes).hexdigest()
+    if file_hash != st.session_state.loaded_profile_hash:
+        try:
+            loaded = json.loads(raw_bytes.decode("utf-8"))
+            st.session_state.inp_full_name = str(loaded.get("full_name", ""))
+            st.session_state.inp_email = str(loaded.get("email", ""))
+            if loaded.get("password"):
+                st.session_state.inp_password = str(loaded.get("password", ""))
+            st.session_state.inp_phone = str(loaded.get("phone", ""))
+            st.session_state.inp_current_company = str(loaded.get("current_company", ""))
+            st.session_state.inp_previous_company = str(loaded.get("previous_company", ""))
+            st.session_state.inp_current_designation = str(loaded.get("current_designation", ""))
+            st.session_state.inp_total_exp = max(0, min(35, int(loaded.get("total_exp", 0))))
+            st.session_state.inp_relevant_exp = max(0, min(35, int(loaded.get("relevant_exp", 0))))
+            st.session_state.inp_current_ctc = str(loaded.get("current_ctc", ""))
+            st.session_state.inp_expected_ctc = str(loaded.get("expected_ctc", ""))
+            st.session_state.inp_roles = str(loaded.get("roles", ""))
+            st.session_state.inp_locations = str(loaded.get("locations", ""))
+            st.session_state.inp_min_exp = max(0, min(30, int(loaded.get("min_exp_filter", 0))))
+            st.session_state.inp_max_exp = max(0, min(30, int(loaded.get("max_exp_filter", 5))))
+            valid_modes = [m for m in loaded.get("work_modes", ["Hybrid", "Remote"]) if m in ["Hybrid", "Remote", "Work from Office"]]
+            st.session_state.inp_work_modes = valid_modes or ["Hybrid", "Remote"]
+            if loaded.get("freshness") in ["Past 24 Hours", "Past 3 Days", "Past 7 Days"]:
+                st.session_state.inp_freshness = loaded["freshness"]
+            st.session_state.inp_notice_days = max(0, min(120, int(loaded.get("notice_days", 0))))
+            st.session_state.inp_lwd = str(loaded.get("lwd", ""))
+            st.session_state.inp_max_jobs = max(1, min(25, int(loaded.get("max_jobs", 10))))
+            st.session_state.inp_degree = str(loaded.get("degree", ""))
+            st.session_state.inp_grad_year = str(loaded.get("grad_year", ""))
+            st.session_state.inp_custom_qa = str(loaded.get("custom_qa", ""))
+
+            if loaded.get("resume_b64") and loaded.get("resume_name"):
+                st.session_state.saved_resume_bytes = base64.b64decode(loaded["resume_b64"])
+                st.session_state.saved_resume_name = str(loaded["resume_name"])
+
+            st.session_state.loaded_profile_hash = file_hash
+            st.success(f"Profile & resume loaded for {st.session_state.inp_full_name or 'user'}! Just review and click Start.")
+        except Exception:
+            st.error("Invalid profile JSON file.")
+
+status_placeholder = st.empty()
 if st.session_state.status_banner:
     status_placeholder.info(st.session_state.status_banner)
 
@@ -649,69 +736,112 @@ with st.form("public_user_form"):
 
     with c1:
         st.subheader("1. Candidate & Portal Login")
-        full_name = st.text_input("Full Name *", value="", placeholder="e.g. Rahul Sharma")
-        email = st.text_input("Naukri Login Email *", value="", placeholder="e.g. rahul.sharma@gmail.com")
-        password = st.text_input("Naukri Password *", type="password", value="", placeholder="Enter your portal password")
-        phone = st.text_input("Mobile Number *", value="", placeholder="e.g. 9876543210")
+        full_name = st.text_input("Full Name *", key="inp_full_name", placeholder="e.g. Rahul Sharma")
+        email = st.text_input("Naukri Login Email *", key="inp_email", placeholder="e.g. rahul.sharma@gmail.com")
+        password = st.text_input("Naukri Password *", type="password", key="inp_password", placeholder="Enter your portal password")
+        phone = st.text_input("Mobile Number *", key="inp_phone", placeholder="e.g. 9876543210")
         uploaded_resume = st.file_uploader("Upload Resume (PDF) *", type=["pdf"])
+        if st.session_state.saved_resume_name and uploaded_resume is None:
+            st.caption(f"📎 Restored from profile: **{st.session_state.saved_resume_name}**")
 
     with c2:
         st.subheader("2. Career & Compensation")
-        current_company = st.text_input("Current / Last Company", value="", placeholder="e.g. Infosys / Wipro (leave blank if fresher)")
-        previous_company = st.text_input("Previous Company", value="", placeholder="Optional")
-        current_designation = st.text_input("Current / Target Role Title", value="", placeholder="e.g. Software Developer")
-        total_exp = st.number_input("Total Experience (Years)", min_value=0, max_value=35, value=0)
-        relevant_exp = st.number_input("Relevant Experience (Years)", min_value=0, max_value=35, value=0)
-        current_ctc = st.text_input("Current CTC (LPA)", value="", placeholder="e.g. 8 (leave blank if fresher)")
-        expected_ctc = st.text_input("Expected CTC (LPA) *", value="", placeholder="e.g. 12")
+        current_company = st.text_input("Current / Last Company", key="inp_current_company", placeholder="e.g. Infosys / Wipro")
+        previous_company = st.text_input("Previous Company", key="inp_previous_company", placeholder="Optional")
+        current_designation = st.text_input("Current / Target Role Title", key="inp_current_designation", placeholder="e.g. Software Developer")
+        total_exp = st.number_input("Total Experience (Years)", min_value=0, max_value=35, key="inp_total_exp")
+        relevant_exp = st.number_input("Relevant Experience (Years)", min_value=0, max_value=35, key="inp_relevant_exp")
+        current_ctc = st.text_input("Current CTC (LPA)", key="inp_current_ctc", placeholder="e.g. 8")
+        expected_ctc = st.text_input("Expected CTC (LPA) *", key="inp_expected_ctc", placeholder="e.g. 12")
 
     with c3:
         st.subheader("3. Dynamic Search Loops")
         roles_input = st.text_input(
             "Target Job Roles (comma-separated) *",
-            value="",
+            key="inp_roles",
             placeholder="e.g. Java Developer, Backend Engineer",
         )
         locations_input = st.text_input(
             "Preferred Cities (comma-separated) *",
-            value="",
+            key="inp_locations",
             placeholder="e.g. Bengaluru, Hyderabad, Pune",
         )
         exp_col1, exp_col2 = st.columns(2)
         with exp_col1:
-            min_exp_filter = st.number_input("Min Job Exp (Yrs)", min_value=0, max_value=30, value=0)
+            min_exp_filter = st.number_input("Min Job Exp (Yrs)", min_value=0, max_value=30, key="inp_min_exp")
         with exp_col2:
-            max_exp_filter = st.number_input("Max Job Exp (Yrs)", min_value=0, max_value=30, value=5)
+            max_exp_filter = st.number_input("Max Job Exp (Yrs)", min_value=0, max_value=30, key="inp_max_exp")
 
         work_modes = st.multiselect(
             "Work Mode Filter",
             ["Hybrid", "Remote", "Work from Office"],
-            default=["Hybrid", "Remote"],
+            key="inp_work_modes",
         )
         job_freshness = st.selectbox(
             "Job Posted Within",
-            options=[("Past 24 Hours", "1"), ("Past 3 Days", "3"), ("Past 7 Days", "7")],
-            format_func=lambda x: x[0],
+            options=["Past 24 Hours", "Past 3 Days", "Past 7 Days"],
+            key="inp_freshness",
         )
-        notice_days = st.number_input("Notice Period (Days)", min_value=0, max_value=120, value=0)
-        lwd = st.text_input("Last Working Day (Optional)", value="", placeholder="DD/MM/YYYY")
-        max_jobs = st.slider("Max Applications Per Run", min_value=1, max_value=25, value=10)
+        notice_days = st.number_input("Notice Period (Days)", min_value=0, max_value=120, key="inp_notice_days")
+        lwd = st.text_input("Last Working Day (Optional)", key="inp_lwd", placeholder="DD/MM/YYYY")
+        max_jobs = st.slider("Max Applications Per Run", min_value=1, max_value=25, key="inp_max_jobs")
 
-    with st.expander("4. Optional Education & Custom Q&A Rules"):
+    with st.expander("4. Optional Education, Custom Q&A & Save Profile Settings"):
         ec1, ec2 = st.columns(2)
         with ec1:
-            degree = st.text_input("Highest Qualification", value="", placeholder="e.g. B.Tech / MBA / MCA (auto-detected from PDF if blank)")
-            grad_year = st.text_input("Graduation Year", value="", placeholder="e.g. 2022 (auto-detected from PDF if blank)")
-            headless = st.checkbox("Headless Mode (Keep checked on live server; uncheck on local PC)", value=True)
+            degree = st.text_input("Highest Qualification", key="inp_degree", placeholder="e.g. B.Tech / MBA / MCA")
+            grad_year = st.text_input("Graduation Year", key="inp_grad_year", placeholder="e.g. 2022")
+            headless = st.checkbox("Headless Mode (Keep checked on live server; uncheck on local PC)", key="inp_headless")
+            save_pwd_in_file = st.checkbox("Include password inside downloaded profile file (only for personal device)", value=False)
         with ec2:
             custom_qa_text = st.text_area(
                 "Custom Question Answers (one per line: keyword = answer)",
-                value="",
+                key="inp_custom_qa",
                 placeholder="cgpa = 8.4\nshift = Yes\nrelocate = Yes",
                 height=110,
             )
 
     submit_btn = st.form_submit_button("▶️ Start Dynamic Auto-Apply", use_container_width=True)
+
+# Export / Download Profile File for Future 1-Click Auto-Fill
+active_resume_bytes = uploaded_resume.getvalue() if uploaded_resume is not None else st.session_state.saved_resume_bytes
+active_resume_name = uploaded_resume.name if uploaded_resume is not None else st.session_state.saved_resume_name
+
+export_data = {
+    "full_name": full_name.strip(),
+    "email": email.strip(),
+    "password": password if save_pwd_in_file else "",
+    "phone": phone.strip(),
+    "current_company": current_company.strip(),
+    "previous_company": previous_company.strip(),
+    "current_designation": current_designation.strip(),
+    "total_exp": int(total_exp),
+    "relevant_exp": int(relevant_exp),
+    "current_ctc": current_ctc.strip(),
+    "expected_ctc": expected_ctc.strip(),
+    "roles": roles_input.strip(),
+    "locations": locations_input.strip(),
+    "min_exp_filter": int(min_exp_filter),
+    "max_exp_filter": int(max_exp_filter),
+    "work_modes": work_modes,
+    "freshness": job_freshness,
+    "notice_days": int(notice_days),
+    "lwd": lwd.strip(),
+    "max_jobs": int(max_jobs),
+    "degree": degree.strip(),
+    "grad_year": grad_year.strip(),
+    "custom_qa": custom_qa_text,
+    "resume_name": active_resume_name or "",
+    "resume_b64": base64.b64encode(active_resume_bytes).decode("utf-8") if active_resume_bytes else "",
+}
+
+st.download_button(
+    "⬇️ Save My Profile & Resume (.json) for 1-Click Daily Auto-Fill",
+    data=json.dumps(export_data, indent=2).encode("utf-8"),
+    file_name="my_autoapply_profile.json",
+    mime="application/json",
+    use_container_width=True,
+)
 
 metric_placeholder = st.empty()
 metric_placeholder.metric("Jobs Applied (Current Session)", f"{st.session_state.applied_count} / {max_jobs}")
@@ -738,6 +868,7 @@ log_placeholder.code(
 if submit_btn:
     roles_list = [r.strip() for r in roles_input.split(",") if r.strip()]
     locations_list = [c.strip() for c in locations_input.split(",") if c.strip()]
+    freshness_map = {"Past 24 Hours": "1", "Past 3 Days": "3", "Past 7 Days": "7"}
 
     missing = []
     if not full_name.strip():
@@ -752,7 +883,7 @@ if submit_btn:
         missing.append("Target Job Roles")
     if not locations_list:
         missing.append("Preferred Cities")
-    if uploaded_resume is None:
+    if not active_resume_bytes:
         missing.append("Resume PDF")
 
     if missing:
@@ -779,7 +910,7 @@ if submit_btn:
             "min_exp_filter": int(min_exp_filter),
             "max_exp_filter": int(max_exp_filter),
             "work_modes": work_modes,
-            "job_age_days": job_freshness[1],
+            "job_age_days": freshness_map.get(job_freshness, "1"),
             "notice_days": int(notice_days),
             "lwd": lwd.strip(),
             "degree": degree.strip(),
@@ -791,8 +922,8 @@ if submit_btn:
 
         run_dynamic_job_loop(
             user_payload,
-            uploaded_resume.getvalue(),
-            uploaded_resume.name,
+            active_resume_bytes,
+            active_resume_name,
             status_placeholder,
             metric_placeholder,
             table_placeholder,
